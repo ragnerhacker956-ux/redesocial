@@ -1,0 +1,458 @@
+import React, { useEffect, useRef, useState } from 'react';
+import { Link, useLocation, useNavigate } from 'react-router-dom';
+import { useFirebase } from '../context/FirebaseContext';
+import {
+  acceptFriendRequest,
+  fetchIncomingFriendRequests,
+  fetchUsersMap,
+  markNotificationsRead,
+} from '../lib/solvexApi';
+import { SOLVEX_LOGO } from '../lib/validation';
+import { UserAvatar } from './UserIdentity';
+import type { UserProfile } from '../types/solvex';
+
+interface TopbarProps {
+  onToggleSidebar: () => void;
+}
+
+export const Topbar: React.FC<TopbarProps> = ({ onToggleSidebar }) => {
+  const location = useLocation();
+  const navigate = useNavigate();
+  const {
+    profile,
+    isAdmin,
+    siteSettings,
+    notifications,
+    unreadNotificationsCount,
+    conversations,
+    unreadMessagesCount,
+    pendingRequestsCount,
+    refreshSidebarData,
+    logout,
+  } = useFirebase();
+
+  const [openBox, setOpenBox] = useState<'friends' | 'messages' | 'notifications' | null>(null);
+  const [guestMenuOpen, setGuestMenuOpen] = useState(false);
+  const [friendRequesters, setFriendRequesters] = useState<UserProfile[]>([]);
+  const [boxActors, setBoxActors] = useState<Map<string, UserProfile>>(new Map());
+  const [loadingBox, setLoadingBox] = useState(false);
+  const popoverRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    setOpenBox(null);
+    setGuestMenuOpen(false);
+  }, [location.pathname]);
+
+  useEffect(() => {
+    const handleOutsideClick = (e: MouseEvent) => {
+      if (popoverRef.current && !popoverRef.current.contains(e.target as Node)) {
+        setOpenBox(null);
+        setGuestMenuOpen(false);
+      }
+    };
+    document.addEventListener('click', handleOutsideClick);
+    return () => document.removeEventListener('click', handleOutsideClick);
+  }, []);
+
+  const handleOpenBox = async (
+    e: React.MouseEvent,
+    type: 'friends' | 'messages' | 'notifications'
+  ) => {
+    e.stopPropagation();
+    if (!profile) return;
+    if (openBox === type) {
+      setOpenBox(null);
+      return;
+    }
+
+    setOpenBox(type);
+    setLoadingBox(true);
+    try {
+      if (type === 'friends') {
+        const reqs = await fetchIncomingFriendRequests(profile.uid);
+        const usersMap = await fetchUsersMap(reqs.map((r) => r.fromUid));
+        setFriendRequesters(
+          reqs.map((r) => usersMap.get(r.fromUid)).filter((u): u is UserProfile => Boolean(u))
+        );
+      } else if (type === 'messages') {
+        const partnerUids = conversations.map((c) =>
+          c.participantA === profile.uid ? c.participantB : c.participantA
+        );
+        const usersMap = await fetchUsersMap(partnerUids);
+        setBoxActors(usersMap);
+      } else if (type === 'notifications') {
+        const actorUids = notifications.slice(0, 8).map((n) => n.actorUid);
+        const usersMap = await fetchUsersMap(actorUids);
+        setBoxActors(usersMap);
+        const unreadIds = notifications.filter((n) => !n.viewed).map((n) => n.id);
+        if (unreadIds.length > 0) {
+          await markNotificationsRead(profile.uid, unreadIds);
+        }
+      }
+    } finally {
+      setLoadingBox(false);
+    }
+  };
+
+  const handleAcceptRequest = async (reqUser: UserProfile) => {
+    if (!profile) return;
+    await acceptFriendRequest(reqUser.uid, profile);
+    setFriendRequesters((prev) => prev.filter((u) => u.uid !== reqUser.uid));
+    await refreshSidebarData();
+  };
+
+  const currentPath = location.pathname;
+
+  return (
+    <>
+      <header className="sx-topbar">
+        <div className="sx-topbar-left">
+          {profile ? (
+            <button
+              type="button"
+              className="sx-icon-btn"
+              aria-label="Alternar menu lateral"
+              onClick={onToggleSidebar}
+            >
+              <i className="fa fa-bars" />
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="sx-icon-btn d-lg-none"
+              aria-label="Menu de navegação"
+              onClick={(e) => {
+                e.stopPropagation();
+                setGuestMenuOpen((v) => !v);
+              }}
+            >
+              <i className={`fa ${guestMenuOpen ? 'fa-xmark' : 'fa-bars'}`} />
+            </button>
+          )}
+          <Link
+            to={profile ? '/home' : '/'}
+            className="sx-brand-link"
+            aria-label={siteSettings.siteName}
+          >
+            <img
+              src={SOLVEX_LOGO}
+              alt="Solvex Cybersecurity"
+              className="sx-brand-logo"
+              referrerPolicy="no-referrer"
+            />
+          </Link>
+        </div>
+
+        <nav className="sx-topbar-nav d-none d-lg-flex" aria-label="Navegação principal">
+          {profile ? (
+            <>
+              <Link to="/home" className={`sx-nav-link ${currentPath === '/home' ? 'active' : ''}`}>
+                Feed Técnico
+              </Link>
+              <Link
+                to="/training"
+                className={`sx-nav-link ${currentPath.startsWith('/training') ? 'active' : ''}`}
+              >
+                Academia
+              </Link>
+              <Link
+                to="/groups/all"
+                className={`sx-nav-link ${currentPath.startsWith('/group') ? 'active' : ''}`}
+              >
+                Comunidades
+              </Link>
+              <Link
+                to="/friends"
+                className={`sx-nav-link ${currentPath === '/friends' ? 'active' : ''}`}
+              >
+                Conexões
+              </Link>
+              <Link
+                to="/messages/all"
+                className={`sx-nav-link ${currentPath.startsWith('/messages') ? 'active' : ''}`}
+              >
+                Mensagens
+              </Link>
+            </>
+          ) : (
+            <>
+              <Link to="/site/about" className="sx-nav-link">
+                Sobre a Rede
+              </Link>
+              <Link to="/site/terms" className="sx-nav-link">
+                Código de Ética
+              </Link>
+              <Link to="/site/privacy" className="sx-nav-link">
+                Privacidade
+              </Link>
+              <Link to="/login" className="sx-nav-link">
+                Acessar Conta
+              </Link>
+            </>
+          )}
+        </nav>
+
+        <div className="sx-topbar-right">
+          {profile ? (
+            <>
+              <button
+                type="button"
+                className="sx-icon-btn"
+                title="Solicitações de Conexão"
+                onClick={(e) => handleOpenBox(e, 'friends')}
+              >
+                <i className="fa fa-user-group" />
+                {pendingRequestsCount > 0 && (
+                  <span className="sx-notif-count">{pendingRequestsCount}</span>
+                )}
+              </button>
+
+              <button
+                type="button"
+                className="sx-icon-btn"
+                title="Mensagens Diretas"
+                onClick={(e) => handleOpenBox(e, 'messages')}
+              >
+                <i className="fa fa-envelope" />
+                {unreadMessagesCount > 0 && (
+                  <span className="sx-notif-count">{unreadMessagesCount}</span>
+                )}
+              </button>
+
+              <button
+                type="button"
+                className="sx-icon-btn"
+                title="Notificações"
+                onClick={(e) => handleOpenBox(e, 'notifications')}
+              >
+                <i className="fa fa-bell" />
+                {unreadNotificationsCount > 0 && (
+                  <span className="sx-notif-count">{unreadNotificationsCount}</span>
+                )}
+              </button>
+
+              <div className="dropdown">
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm d-flex align-items-center gap-2 px-2 px-sm-3 py-1 py-sm-2"
+                  data-bs-toggle="dropdown"
+                  aria-expanded="false"
+                  aria-label="Menu da conta"
+                >
+                  <UserAvatar user={profile} size={22} />
+                  <span className="d-none d-sm-inline text-truncate" style={{ maxWidth: 120 }}>
+                    {profile.firstName}
+                  </span>
+                  <i className="fa fa-chevron-down" style={{ fontSize: 11 }} />
+                </button>
+                <ul className="dropdown-menu dropdown-menu-end">
+                  <li>
+                    <Link className="dropdown-item" to={`/u/${profile.username}`}>
+                      <i className="fa fa-user me-2" />
+                      Meu Perfil
+                    </Link>
+                  </li>
+                  <li>
+                    <Link className="dropdown-item" to={`/u/${profile.username}/edit`}>
+                      <i className="fa fa-sliders me-2" />
+                      Configurações
+                    </Link>
+                  </li>
+                  {isAdmin && (
+                    <li>
+                      <Link className="dropdown-item" to="/administrator">
+                        <i className="fa fa-shield-halved me-2" />
+                        Administração
+                      </Link>
+                    </li>
+                  )}
+                  <li>
+                    <hr className="dropdown-divider" />
+                  </li>
+                  <li>
+                    <button
+                      type="button"
+                      className="dropdown-item text-danger"
+                      onClick={async () => {
+                        await logout();
+                        navigate('/');
+                      }}
+                    >
+                      <i className="fa fa-right-from-bracket me-2" />
+                      Sair
+                    </button>
+                  </li>
+                </ul>
+              </div>
+            </>
+          ) : (
+            <Link to="/login" className="btn btn-primary btn-sm px-3 px-sm-4 py-2 text-nowrap">
+              Entrar
+            </Link>
+          )}
+        </div>
+      </header>
+
+      {!profile && guestMenuOpen && (
+        <div ref={popoverRef} className="sx-topbar-popover show-box d-lg-none">
+          <div className="d-flex flex-column p-2 gap-1">
+            <Link
+              to="/site/about"
+              className="sx-sidebar-link"
+              onClick={() => setGuestMenuOpen(false)}
+            >
+              <i className="fa fa-shield-halved" />
+              <span>Sobre a Rede</span>
+            </Link>
+            <Link
+              to="/site/terms"
+              className="sx-sidebar-link"
+              onClick={() => setGuestMenuOpen(false)}
+            >
+              <i className="fa fa-scale-balanced" />
+              <span>Código de Ética</span>
+            </Link>
+            <Link
+              to="/site/privacy"
+              className="sx-sidebar-link"
+              onClick={() => setGuestMenuOpen(false)}
+            >
+              <i className="fa fa-user-shield" />
+              <span>Privacidade</span>
+            </Link>
+            <Link
+              to="/login"
+              className="sx-sidebar-link text-danger fw-semibold"
+              onClick={() => setGuestMenuOpen(false)}
+            >
+              <i className="fa fa-right-to-bracket" />
+              <span>Acessar Conta</span>
+            </Link>
+          </div>
+        </div>
+      )}
+
+      {profile && openBox && (
+        <div ref={popoverRef} className="sx-topbar-popover show-box">
+          <div className="d-flex align-items-center justify-content-between px-3 py-2 border-bottom border-secondary border-opacity-25">
+            <strong className="small">
+              {openBox === 'friends'
+                ? 'Solicitações de Conexão'
+                : openBox === 'messages'
+                ? 'Mensagens Diretas'
+                : 'Notificações'}
+            </strong>
+            <Link
+              to={
+                openBox === 'friends'
+                  ? '/friends'
+                  : openBox === 'messages'
+                  ? '/messages/all'
+                  : '/notifications/all'
+              }
+              className="small text-danger"
+              onClick={() => setOpenBox(null)}
+            >
+              Ver tudo
+            </Link>
+          </div>
+          <div style={{ maxHeight: 320, overflowY: 'auto' }}>
+            {loadingBox ? (
+              <div className="text-center py-3 text-secondary small">Carregando...</div>
+            ) : openBox === 'friends' ? (
+              friendRequesters.length === 0 ? (
+                <div className="p-3 text-center text-secondary small">
+                  Nenhuma solicitação pendente.
+                </div>
+              ) : (
+                friendRequesters.map((u) => (
+                  <div
+                    key={u.uid}
+                    className="d-flex align-items-center justify-content-between p-2 border-bottom border-secondary border-opacity-25"
+                  >
+                    <div className="d-flex align-items-center gap-2">
+                      <UserAvatar user={u} size={36} />
+                      <Link
+                        to={`/u/${u.username}`}
+                        className="fw-semibold small text-light"
+                        onClick={() => setOpenBox(null)}
+                      >
+                        {u.fullname}
+                      </Link>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      onClick={() => handleAcceptRequest(u)}
+                    >
+                      Aceitar
+                    </button>
+                  </div>
+                ))
+              )
+            ) : openBox === 'messages' ? (
+              conversations.length === 0 ? (
+                <div className="p-3 text-center text-secondary small">
+                  Nenhuma conversa recente.
+                </div>
+              ) : (
+                conversations.slice(0, 8).map((c) => {
+                  const partnerUid =
+                    c.participantA === profile.uid ? c.participantB : c.participantA;
+                  const partner = boxActors.get(partnerUid);
+                  return (
+                    <Link
+                      key={c.id}
+                      to={partner ? `/messages/message/${partner.username}` : '/messages/all'}
+                      className="d-flex align-items-start gap-2 p-2 border-bottom border-secondary border-opacity-25 text-light"
+                      onClick={() => setOpenBox(null)}
+                    >
+                      <img
+                        src={partner?.avatarUrl || '/themes/goblue/images/nopictures/users/small.jpg'}
+                        width={36}
+                        height={36}
+                        className="rounded object-fit-cover"
+                        alt={partner?.fullname || 'Membro'}
+                      />
+                      <div className="small overflow-hidden">
+                        <div className="fw-semibold">{partner?.fullname || 'Membro'}</div>
+                        <div className="text-secondary text-truncate" style={{ maxWidth: 220 }}>
+                          {c.lastMessage}
+                        </div>
+                      </div>
+                    </Link>
+                  );
+                })
+              )
+            ) : notifications.length === 0 ? (
+              <div className="p-3 text-center text-secondary small">
+                Nenhuma notificação no momento.
+              </div>
+            ) : (
+              notifications.slice(0, 8).map((n) => {
+                const actor = boxActors.get(n.actorUid);
+                return (
+                  <Link
+                    key={n.id}
+                    to={n.url}
+                    className="d-flex align-items-start gap-2 p-2 border-bottom border-secondary border-opacity-25 text-light"
+                    onClick={() => setOpenBox(null)}
+                  >
+                    <img
+                      src={actor?.avatarUrl || '/themes/goblue/images/nopictures/users/small.jpg'}
+                      width={36}
+                      height={36}
+                      className="rounded object-fit-cover"
+                      alt={actor?.fullname || 'Membro'}
+                    />
+                    <div className="small">{n.text}</div>
+                  </Link>
+                );
+              })
+            )}
+          </div>
+        </div>
+      )}
+    </>
+  );
+};
