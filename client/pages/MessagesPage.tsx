@@ -1,21 +1,21 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import { RankBadge, UserAvatar } from '../components/UserIdentity';
-import { useFirebase } from '../context/FirebaseContext';
+import { useAuth } from '../context/AuthContext';
 import {
+  fetchConversationMessages,
   fetchUserByUsername,
   getConversationId,
   listPublicUsers,
   markConversationRead,
   sendDirectMessage,
-  subscribeConversationMessages,
 } from '../lib/solvexApi';
 import { formatReadableError, friendlyTime, LIMITS } from '../lib/validation';
 import type { DirectMessage, UserProfile } from '../types/solvex';
 
 export const MessagesPage: React.FC = () => {
   const { username } = useParams();
-  const { profile, conversations } = useFirebase();
+  const { profile, conversations, refreshSidebarData } = useAuth();
 
   const [allUsers, setAllUsers] = useState<UserProfile[]>([]);
   const [selectedPartner, setSelectedPartner] = useState<UserProfile | null>(null);
@@ -67,10 +67,21 @@ export const MessagesPage: React.FC = () => {
     return getConversationId(profile.uid, selectedPartner.uid);
   }, [profile, selectedPartner]);
 
-  const activeConversationExists = useMemo(
-    () => Boolean(activeConversationId && conversations.some((c) => c.id === activeConversationId)),
+  const activeConversation = useMemo(
+    () =>
+      activeConversationId
+        ? conversations.find((c) => c.id === activeConversationId) || null
+        : null,
     [activeConversationId, conversations]
   );
+
+  const activeConversationExists = Boolean(activeConversation);
+  const activeUnreadCount = useMemo(() => {
+    if (!profile || !activeConversation) return 0;
+    return activeConversation.participantA === profile.uid
+      ? activeConversation.unreadByA
+      : activeConversation.unreadByB;
+  }, [profile, activeConversation]);
 
   useEffect(() => {
     if (!profile || !activeConversationId || !activeConversationExists) {
@@ -78,19 +89,48 @@ export const MessagesPage: React.FC = () => {
       return;
     }
 
-    markConversationRead(activeConversationId, profile.uid).catch(() => {});
-    const unsub = subscribeConversationMessages(activeConversationId, (msgs) => {
-      setThread(msgs);
-      markConversationRead(activeConversationId, profile.uid).catch(() => {});
-    });
-    return unsub;
-  }, [profile, activeConversationId, activeConversationExists]);
+    let cancelled = false;
+
+    const loadMessages = async (markRead: boolean) => {
+      try {
+        const msgs = await fetchConversationMessages(activeConversationId);
+        if (cancelled) return;
+        setThread((prev) => {
+          if (
+            prev.length === msgs.length &&
+            prev[prev.length - 1]?.id === msgs[msgs.length - 1]?.id
+          ) {
+            return prev;
+          }
+          return msgs;
+        });
+        if (markRead && activeUnreadCount > 0) {
+          await markConversationRead(activeConversationId);
+          await refreshSidebarData();
+        }
+      } catch {
+        // Non-blocking polling failure
+      }
+    };
+
+    loadMessages(true);
+    const intervalId = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        loadMessages(false);
+      }
+    }, 4000);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(intervalId);
+    };
+  }, [profile, activeConversationId, activeConversationExists, activeUnreadCount, refreshSidebarData]);
 
   useEffect(() => {
     if (scrollRef.current) {
       scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
     }
-  }, [thread]);
+  }, [thread.length, activeConversationId]);
 
   const conversationRows = useMemo(() => {
     if (!profile) return [];
@@ -125,8 +165,15 @@ export const MessagesPage: React.FC = () => {
     setSending(true);
     setError(null);
     try {
-      await sendDirectMessage(profile.uid, selectedPartner.uid, messageText);
+      await sendDirectMessage(selectedPartner.uid, messageText);
       setMessageText('');
+      if (activeConversationId) {
+        const [msgs] = await Promise.all([
+          fetchConversationMessages(activeConversationId).catch(() => []),
+          refreshSidebarData(),
+        ]);
+        setThread(msgs);
+      }
     } catch (err) {
       setError(formatReadableError(err));
     } finally {

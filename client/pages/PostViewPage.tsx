@@ -1,14 +1,14 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import { WallPostCard } from '../components/WallPostCard';
-import { useFirebase } from '../context/FirebaseContext';
-import { enrichWallPosts, fetchPostById } from '../lib/solvexApi';
+import { useAuth } from '../context/AuthContext';
+import { fetchPostById } from '../lib/solvexApi';
 import { formatReadableError } from '../lib/validation';
 import type { EnrichedPost } from '../types/solvex';
 
 export const PostViewPage: React.FC = () => {
   const { id = '' } = useParams();
-  const { profile } = useFirebase();
+  const { profile } = useAuth();
   const [item, setItem] = useState<EnrichedPost | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -18,13 +18,7 @@ export const PostViewPage: React.FC = () => {
     setLoading(true);
     setError(null);
     try {
-      const post = await fetchPostById(id);
-      if (!post) {
-        setItem(null);
-        setLoading(false);
-        return;
-      }
-      const [enriched] = await enrichWallPosts([post], profile.uid);
+      const enriched = await fetchPostById(id);
       setItem(enriched || null);
     } catch (err) {
       setError(formatReadableError(err));
@@ -62,7 +56,7 @@ export const PostViewPage: React.FC = () => {
             </div>
           </div>
         ) : (
-          <WallPostCard item={item} onRefresh={loadPost} />
+          <WallPostCard item={item} defaultExpanded onRefresh={loadPost} />
         )}
       </div>
     </div>

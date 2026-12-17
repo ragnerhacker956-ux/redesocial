@@ -1,14 +1,16 @@
 import React, { useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { useFirebase } from '../context/FirebaseContext';
+import { useAuth } from '../context/AuthContext';
 import { createGroup } from '../lib/solvexApi';
 import { formatReadableError, LIMITS } from '../lib/validation';
+import type { PrivacyLevel } from '../types/solvex';
 
 export const GroupsAddPage: React.FC = () => {
   const navigate = useNavigate();
-  const { profile, refreshSidebarData } = useFirebase();
+  const { profile, refreshSidebarData } = useAuth();
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
+  const [privacy, setPrivacy] = useState<PrivacyLevel>(3);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -20,10 +22,9 @@ export const GroupsAddPage: React.FC = () => {
     setSubmitting(true);
     try {
       const groupId = await createGroup({
-        ownerUid: profile.uid,
         title,
         description,
-        privacy: 3,
+        privacy,
       });
       await refreshSidebarData();
       navigate(`/group/${groupId}`);
@@ -36,8 +37,8 @@ export const GroupsAddPage: React.FC = () => {
 
   return (
     <div className="container-xl py-4">
-      <div className="sx-card mx-auto" style={{ maxWidth: 620 }}>
-        <div className="sx-card-header">Criar Comunidade Privada</div>
+      <div className="sx-card mx-auto" style={{ maxWidth: 640 }}>
+        <div className="sx-card-header">Criar Comunidade</div>
         <div className="sx-card-body">
           {error && <div className="alert alert-danger py-2 small mb-3">{error}</div>}
           <form onSubmit={handleSubmit}>
@@ -67,6 +68,18 @@ export const GroupsAddPage: React.FC = () => {
               />
             </div>
 
+            <div className="mb-3">
+              <label className="form-label small text-secondary">Visibilidade Inicial</label>
+              <select
+                className="form-select"
+                value={privacy}
+                onChange={(e) => setPrivacy(Number(e.target.value) === 2 ? 2 : 3)}
+              >
+                <option value={3}>Privada (Oculta — apenas convidados)</option>
+                <option value={2}>Pública (Visível para membros da rede)</option>
+              </select>
+            </div>
+
             <div
               className="p-3 rounded-3 mb-4 small"
               style={{
@@ -75,9 +88,19 @@ export const GroupsAddPage: React.FC = () => {
                 color: '#cbd5e1',
               }}
             >
-              <i className="fa fa-lock text-danger me-2" />
-              <strong>Comunidade Oculta por Padrão:</strong> Apenas você e os pesquisadores que você
-              convidar formalmente terão visibilidade e acesso às publicações deste grupo.
+              <i className={`fa ${privacy === 3 ? 'fa-lock' : 'fa-globe'} text-danger me-2`} />
+              {privacy === 3 ? (
+                <>
+                  <strong>Comunidade Privada:</strong> Apenas você, administradores designados e os
+                  pesquisadores convidados terão visibilidade e acesso ao grupo.
+                </>
+              ) : (
+                <>
+                  <strong>Comunidade Pública:</strong> Membros autenticados da rede poderão
+                  encontrar e participar da comunidade. Você poderá alterá-la para privada a qualquer
+                  momento.
+                </>
+              )}
             </div>
 
             <div className="d-flex justify-content-end gap-2">
@@ -85,7 +108,7 @@ export const GroupsAddPage: React.FC = () => {
                 Cancelar
               </Link>
               <button type="submit" className="btn btn-primary" disabled={submitting}>
-                {submitting ? 'Criando...' : 'Criar Comunidade Privada'}
+                {submitting ? 'Criando...' : 'Criar Comunidade'}
               </button>
             </div>
           </form>

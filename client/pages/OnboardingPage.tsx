@@ -1,32 +1,49 @@
 import React, { useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { useFirebase } from '../context/FirebaseContext';
+import { useAuth } from '../context/AuthContext';
 import { createInitialProfile } from '../lib/solvexApi';
 import { formatReadableError, LIMITS, SOLVEX_LOGO } from '../lib/validation';
 import type { Gender } from '../types/solvex';
 
 export const OnboardingPage: React.FC = () => {
   const navigate = useNavigate();
-  const { firebaseUser, refreshProfile, logout } = useFirebase();
+  const { supabaseUser, refreshProfile, logout } = useAuth();
 
-  const displayParts = (firebaseUser?.displayName || '').trim().split(/\s+/);
-  const defaultFirst = displayParts[0] || '';
-  const defaultLast = displayParts.slice(1).join(' ') || '';
-  const defaultHandle = (firebaseUser?.email?.split('@')[0] || 'pesquisador')
+  const meta = (supabaseUser?.user_metadata || {}) as Record<string, unknown>;
+  const fullName = typeof meta.full_name === 'string' ? meta.full_name : '';
+  const displayParts = fullName.trim().split(/\s+/).filter(Boolean);
+  const defaultFirst =
+    (typeof meta.first_name === 'string' && meta.first_name.trim()) || displayParts[0] || '';
+  const defaultLast =
+    (typeof meta.last_name === 'string' && meta.last_name.trim()) ||
+    displayParts.slice(1).join(' ') ||
+    '';
+  const defaultHandle = (
+    (typeof meta.username === 'string' && meta.username.trim()) ||
+    supabaseUser?.email?.split('@')[0] ||
+    'pesquisador'
+  )
     .replace(/[^a-zA-Z0-9_-]/g, '_')
     .slice(0, 24);
+  const defaultAvatar = typeof meta.avatar_url === 'string' ? meta.avatar_url : undefined;
 
   const [firstName, setFirstName] = useState(defaultFirst);
   const [lastName, setLastName] = useState(defaultLast);
   const [username, setUsername] = useState(defaultHandle);
-  const [specialty, setSpecialty] = useState('');
-  const [gender, setGender] = useState<Gender>('other');
-  const [birthdate, setBirthdate] = useState('');
-  const [bio, setBio] = useState('');
+  const [specialty, setSpecialty] = useState(
+    typeof meta.specialty === 'string' ? meta.specialty : ''
+  );
+  const [gender, setGender] = useState<Gender>(
+    meta.gender === 'male' || meta.gender === 'female' ? meta.gender : 'other'
+  );
+  const [birthdate, setBirthdate] = useState(
+    typeof meta.birthdate === 'string' ? meta.birthdate : ''
+  );
+  const [bio, setBio] = useState(typeof meta.bio === 'string' ? meta.bio : '');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  if (!firebaseUser) return null;
+  if (!supabaseUser) return null;
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -34,8 +51,6 @@ export const OnboardingPage: React.FC = () => {
     setSubmitting(true);
     try {
       await createInitialProfile({
-        uid: firebaseUser.uid,
-        email: firebaseUser.email || '',
         username,
         firstName,
         lastName,
@@ -43,7 +58,7 @@ export const OnboardingPage: React.FC = () => {
         gender,
         birthdate,
         bio,
-        avatarUrl: firebaseUser.photoURL || undefined,
+        avatarUrl: defaultAvatar,
       });
       await refreshProfile();
       navigate('/home');
@@ -75,6 +90,7 @@ export const OnboardingPage: React.FC = () => {
                   <img
                     src={SOLVEX_LOGO}
                     alt="Solvex Cybersecurity"
+                    decoding="async"
                     style={{ maxWidth: 200, width: '100%', height: 'auto' }}
                     referrerPolicy="no-referrer"
                   />

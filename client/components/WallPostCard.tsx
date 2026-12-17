@@ -1,56 +1,238 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { useFirebase } from '../context/FirebaseContext';
+import { useAuth } from '../context/AuthContext';
 import {
   addPostComment,
   deletePostComment,
   deleteWallPost,
+  toggleCommentReaction,
   togglePostReaction,
   updateWallPost,
 } from '../lib/solvexApi';
 import { formatReadableError, friendlyTime, LIMITS, REACTION_META } from '../lib/validation';
 import { RankBadge, UserAvatar } from './UserIdentity';
-import type { EnrichedPost, ReactionType } from '../types/solvex';
+import type { EnrichedComment, EnrichedPost, ReactionType } from '../types/solvex';
 
 interface WallPostCardProps {
   item: EnrichedPost;
+  canModerate?: boolean;
+  defaultExpanded?: boolean;
   onRefresh: () => Promise<void> | void;
 }
 
-export const WallPostCard: React.FC<WallPostCardProps> = ({ item, onRefresh }) => {
-  const { profile, isAdmin } = useFirebase();
-  const { post, author, targetOwner, targetGroup, taggedFriends, comments, reactionCounts, viewerReaction } =
-    item;
+interface ReplyTargetState {
+  rootCommentId: string;
+  mentionUsername: string;
+  authorName: string;
+}
+
+export const WallPostCard: React.FC<WallPostCardProps> = ({
+  item,
+  canModerate = false,
+  defaultExpanded = false,
+  onRefresh,
+}) => {
+  const { profile, isAdmin } = useAuth();
+  const {
+    post,
+    author,
+    targetOwner,
+    targetGroup,
+    taggedFriends,
+    comments,
+    reactionCounts,
+    viewerReaction,
+  } = item;
 
   const commentInputRef = useRef<HTMLInputElement>(null);
+  const replyInputRef = useRef<HTMLInputElement>(null);
+  const reactionRef = useRef<HTMLDivElement>(null);
+  const longPressTimerRef = useRef<number | null>(null);
+
   const [commentText, setCommentText] = useState('');
   const [submittingComment, setSubmittingComment] = useState(false);
+
+  const [replyTarget, setReplyTarget] = useState<ReplyTargetState | null>(null);
+  const [replyText, setReplyText] = useState('');
+  const [submittingReply, setSubmittingReply] = useState(false);
+
+  const [showAllComments, setShowAllComments] = useState(defaultExpanded);
+  const [expandedThreads, setExpandedThreads] = useState<Record<string, boolean>>({});
+  const [commentsOpen, setCommentsOpen] = useState(true);
+
   const [reacting, setReacting] = useState(false);
+  const [reactionsOpen, setReactionsOpen] = useState(false);
+  const [optReaction, setOptReaction] = useState<ReactionType | null | undefined>(undefined);
+  const [optCounts, setOptCounts] = useState<Partial<Record<ReactionType, number>> | null>(null);
+
+  const [commentLikeOverrides, setCommentLikeOverrides] = useState<
+    Record<string, { liked: boolean; delta: number }>
+  >({});
+
+  const [copiedLink, setCopiedLink] = useState(false);
+  const [lightboxOpen, setLightboxOpen] = useState(false);
+
   const [editing, setEditing] = useState(false);
   const [editText, setEditText] = useState(post.text);
   const [editCode, setEditCode] = useState(post.codeSnippet);
   const [savingEdit, setSavingEdit] = useState(false);
+  const [confirmDeletePost, setConfirmDeletePost] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  // Sync optimistic overrides when fresh server data arrives
+  useEffect(() => {
+    setOptReaction(undefined);
+    setOptCounts(null);
+  }, [viewerReaction, reactionCounts]);
+
+  useEffect(() => {
+    setCommentLikeOverrides({});
+  }, [comments]);
+
+  useEffect(() => {
+    if (!reactionsOpen) return;
+    const handleOutside = (e: MouseEvent | TouchEvent) => {
+      if (reactionRef.current && !reactionRef.current.contains(e.target as Node)) {
+        setReactionsOpen(false);
+      }
+    };
+    document.addEventListener('click', handleOutside);
+    document.addEventListener('touchstart', handleOutside);
+    return () => {
+      document.removeEventListener('click', handleOutside);
+      document.removeEventListener('touchstart', handleOutside);
+    };
+  }, [reactionsOpen]);
+
+  useEffect(() => {
+    if (!lightboxOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setLightboxOpen(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [lightboxOpen]);
+
+  useEffect(() => {
+    if (replyTarget) {
+      window.setTimeout(() => {
+        replyInputRef.current?.focus();
+      }, 30);
+    }
+  }, [replyTarget]);
+
+  const { rootComments, repliesByRootId } = useMemo(() => {
+    const idSet = new Set(comments.map((c) => c.id));
+    const roots: EnrichedComment[] = [];
+    const repliesMap = new Map<string, EnrichedComment[]>();
+
+    for (const c of comments) {
+      if (c.parentCommentId && idSet.has(c.parentCommentId)) {
+        const list = repliesMap.get(c.parentCommentId) || [];
+        list.push(c);
+        repliesMap.set(c.parentCommentId, list);
+      } else {
+        roots.push(c);
+      }
+    }
+    return { rootComments: roots, repliesByRootId: repliesMap };
+  }, [comments]);
 
   if (!profile) return null;
 
   const canManage =
-    profile.uid === post.authorUid || profile.uid === post.ownerUid || isAdmin;
+    profile.uid === post.authorUid || profile.uid === post.ownerUid || canModerate || isAdmin;
 
-  const totalReactions = Object.values(reactionCounts).reduce((a, b) => a + (b || 0), 0);
+  const activeViewerReaction = optReaction !== undefined ? optReaction : viewerReaction;
+  const activeReactionCounts = optCounts || reactionCounts;
+
+  const activeReactionEntries = (
+    Object.entries(activeReactionCounts) as [ReactionType, number][]
+  )
+    .filter(([, count]) => count > 0)
+    .sort((a, b) => b[1] - a[1]);
+
+  const totalReactions = activeReactionEntries.reduce((acc, [, count]) => acc + count, 0);
+
+  const visibleRootComments =
+    showAllComments || rootComments.length <= 2
+      ? rootComments
+      : rootComments.slice(rootComments.length - 2);
+  const hiddenRootCount = Math.max(0, rootComments.length - visibleRootComments.length);
 
   const handleReact = async (subtype: ReactionType) => {
     if (reacting) return;
+
+    const prevReaction = activeViewerReaction;
+    const nextReaction: ReactionType | null = prevReaction === subtype ? null : subtype;
+    const nextCounts: Partial<Record<ReactionType, number>> = { ...activeReactionCounts };
+    if (prevReaction) {
+      nextCounts[prevReaction] = Math.max(0, (nextCounts[prevReaction] || 1) - 1);
+    }
+    if (nextReaction) {
+      nextCounts[nextReaction] = (nextCounts[nextReaction] || 0) + 1;
+    }
+
+    setOptReaction(nextReaction);
+    setOptCounts(nextCounts);
     setReacting(true);
     setErrorMsg(null);
     try {
-      await togglePostReaction(post.id, post.authorUid, profile, subtype, post.wallType, post.ownerUid);
+      await togglePostReaction(post.id, subtype);
       await onRefresh();
     } catch (err) {
+      setOptReaction(undefined);
+      setOptCounts(null);
       setErrorMsg(formatReadableError(err));
     } finally {
       setReacting(false);
     }
+  };
+
+  const handleToggleCommentLike = async (comment: EnrichedComment) => {
+    const currentlyLiked = commentLikeOverrides[comment.id]
+      ? commentLikeOverrides[comment.id].liked
+      : Boolean(comment.viewerReaction);
+
+    const nextLiked = !currentlyLiked;
+    setCommentLikeOverrides((prev) => ({
+      ...prev,
+      [comment.id]: {
+        liked: nextLiked,
+        delta: nextLiked
+          ? comment.viewerReaction
+            ? 0
+            : 1
+          : comment.viewerReaction
+            ? -1
+            : 0,
+      },
+    }));
+
+    setErrorMsg(null);
+    try {
+      await toggleCommentReaction(comment.id, 'like');
+      await onRefresh();
+    } catch (err) {
+      setCommentLikeOverrides((prev) => {
+        const clone = { ...prev };
+        delete clone[comment.id];
+        return clone;
+      });
+      setErrorMsg(formatReadableError(err));
+    }
+  };
+
+  const handleOpenReply = (rootId: string, targetComment: EnrichedComment) => {
+    setCommentsOpen(true);
+    setExpandedThreads((prev) => ({ ...prev, [rootId]: true }));
+    const isChild = targetComment.id !== rootId;
+    setReplyTarget({
+      rootCommentId: rootId,
+      mentionUsername: targetComment.author.username,
+      authorName: targetComment.author.fullname,
+    });
+    setReplyText(isChild ? `@${targetComment.author.username} ` : '');
   };
 
   const handleCommentSubmit = async (e: React.FormEvent) => {
@@ -59,8 +241,9 @@ export const WallPostCard: React.FC<WallPostCardProps> = ({ item, onRefresh }) =
     setSubmittingComment(true);
     setErrorMsg(null);
     try {
-      await addPostComment(post.id, post.authorUid, profile, commentText, post.wallType, post.ownerUid);
+      await addPostComment(post.id, commentText, null);
       setCommentText('');
+      setShowAllComments(true);
       await onRefresh();
     } catch (err) {
       setErrorMsg(formatReadableError(err));
@@ -69,10 +252,29 @@ export const WallPostCard: React.FC<WallPostCardProps> = ({ item, onRefresh }) =
     }
   };
 
+  const handleReplySubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!replyTarget || !replyText.trim() || submittingReply) return;
+    setSubmittingReply(true);
+    setErrorMsg(null);
+    const rootId = replyTarget.rootCommentId;
+    try {
+      await addPostComment(post.id, replyText, rootId);
+      setReplyText('');
+      setReplyTarget(null);
+      setExpandedThreads((prev) => ({ ...prev, [rootId]: true }));
+      await onRefresh();
+    } catch (err) {
+      setErrorMsg(formatReadableError(err));
+    } finally {
+      setSubmittingReply(false);
+    }
+  };
+
   const handleDeleteComment = async (commentId: string) => {
     setErrorMsg(null);
     try {
-      await deletePostComment(post.id, commentId, post.wallType, post.ownerUid);
+      await deletePostComment(post.id, commentId);
       await onRefresh();
     } catch (err) {
       setErrorMsg(formatReadableError(err));
@@ -82,7 +284,8 @@ export const WallPostCard: React.FC<WallPostCardProps> = ({ item, onRefresh }) =
   const handleDeletePost = async () => {
     setErrorMsg(null);
     try {
-      await deleteWallPost(post.id, post.wallType, post.ownerUid);
+      await deleteWallPost(post.id);
+      setConfirmDeletePost(false);
       await onRefresh();
     } catch (err) {
       setErrorMsg(formatReadableError(err));
@@ -94,7 +297,7 @@ export const WallPostCard: React.FC<WallPostCardProps> = ({ item, onRefresh }) =
     setSavingEdit(true);
     setErrorMsg(null);
     try {
-      await updateWallPost(post.id, editText, editCode, post.wallType, post.ownerUid);
+      await updateWallPost(post.id, editText, editCode);
       setEditing(false);
       await onRefresh();
     } catch (err) {
@@ -104,306 +307,617 @@ export const WallPostCard: React.FC<WallPostCardProps> = ({ item, onRefresh }) =
     }
   };
 
-  return (
-    <article className="sx-card mb-3">
-      <div className="sx-card-body">
-        <div className="d-flex align-items-start justify-content-between gap-2 gap-sm-3">
-          <div className="d-flex align-items-center gap-2 gap-sm-3 min-w-0">
-            <UserAvatar user={author} size={44} />
-            <div className="min-w-0">
-              <div className="d-flex flex-wrap align-items-center gap-2">
-                <Link to={`/u/${author.username}`} className="fw-semibold text-light">
-                  {author.fullname}
-                </Link>
-                <RankBadge xp={author.xp} compact />
-                {targetGroup ? (
-                  <>
-                    <span className="text-secondary">· em</span>
-                    <Link to={`/group/${targetGroup.id}`} className="fw-semibold text-danger">
-                      {targetGroup.title}
-                    </Link>
-                  </>
-                ) : targetOwner ? (
-                  <>
-                    <span className="text-secondary">→</span>
-                    <Link to={`/u/${targetOwner.username}`} className="fw-semibold text-light">
-                      {targetOwner.fullname}
-                    </Link>
-                  </>
-                ) : null}
-              </div>
-              <div className="sx-meta-line">
-                <span>{post.category}</span>
-                <span aria-hidden="true">·</span>
-                <Link to={`/post/view/${post.id}`} className="text-secondary">
-                  {friendlyTime(post.createdAt)}
-                </Link>
-                {post.location && (
-                  <>
-                    <span aria-hidden="true">·</span>
-                    <span>{post.location}</span>
-                  </>
-                )}
-                <span aria-hidden="true">·</span>
-                <span>{post.access === 2 ? 'Público' : 'Conexões'}</span>
-              </div>
+  const handleCopyPermalink = async () => {
+    const url = `${window.location.origin}/post/view/${post.id}`;
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(url);
+      } else {
+        const tmp = document.createElement('textarea');
+        tmp.value = url;
+        document.body.appendChild(tmp);
+        tmp.select();
+        document.execCommand('copy');
+        document.body.removeChild(tmp);
+      }
+      setCopiedLink(true);
+      window.setTimeout(() => setCopiedLink(false), 2200);
+    } catch {
+      setErrorMsg('Não foi possível copiar o link automaticamente.');
+    }
+  };
+
+  const handleFocusComment = () => {
+    setCommentsOpen(true);
+    window.setTimeout(() => {
+      commentInputRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      commentInputRef.current?.focus();
+    }, 40);
+  };
+
+  const renderCommentNode = (c: EnrichedComment, rootId: string, isReply: boolean) => {
+    const override = commentLikeOverrides[c.id];
+    const isLiked = override ? override.liked : Boolean(c.viewerReaction);
+    const totalLikes = Math.max(0, c.totalReactions + (override ? override.delta : 0));
+    const canDeleteComment =
+      profile.uid === c.authorUid || profile.uid === post.authorUid || canModerate || isAdmin;
+
+    return (
+      <div key={c.id} className="sx-comment-row">
+        <UserAvatar
+          user={c.author}
+          size={isReply ? 26 : 32}
+          className="rounded-circle object-fit-cover flex-shrink-0 mt-1"
+        />
+        <div className="sx-comment-body-wrap">
+          <div className="sx-comment-bubble">
+            <div className="d-flex align-items-center gap-2 flex-wrap">
+              <Link to={`/u/${c.author.username}`} className="fw-semibold small text-light">
+                {c.author.fullname}
+              </Link>
+              <RankBadge xp={c.author.xp} compact />
+            </div>
+            <div className="sx-comment-text">
+              {c.text}
+              {totalLikes > 0 && (
+                <span className="sx-comment-react-chip tabular-nums" title="Curtidas no comentário">
+                  <span>👍</span>
+                  <span>{totalLikes}</span>
+                </span>
+              )}
             </div>
           </div>
 
-          {canManage && (
-            <div className="dropdown">
+          <div className="sx-comment-actions">
+            <button
+              type="button"
+              className={`sx-comment-action-link ${isLiked ? 'reacted' : ''}`}
+              onClick={() => handleToggleCommentLike(c)}
+            >
+              {isLiked ? 'Curtiu' : 'Curtir'}
+            </button>
+            <button
+              type="button"
+              className="sx-comment-action-link"
+              onClick={() => handleOpenReply(rootId, c)}
+            >
+              Responder
+            </button>
+            <span className="sx-mono" style={{ fontSize: 11 }}>
+              {friendlyTime(c.createdAt)}
+            </span>
+            {canDeleteComment && (
               <button
                 type="button"
-                className="sx-icon-btn"
-                data-bs-toggle="dropdown"
-                aria-expanded="false"
-                aria-label="Opções da publicação"
+                className="sx-comment-action-link text-danger"
+                onClick={() => handleDeleteComment(c.id)}
               >
-                <i className="fa fa-ellipsis" />
+                Excluir
               </button>
-              <ul className="dropdown-menu dropdown-menu-end">
-                <li>
-                  <button
-                    type="button"
-                    className="dropdown-item"
-                    onClick={() => {
-                      setEditText(post.text);
-                      setEditCode(post.codeSnippet);
-                      setEditing(true);
-                    }}
-                  >
-                    <i className="fa fa-pen me-2" />
-                    Editar
-                  </button>
-                </li>
-                <li>
-                  <button
-                    type="button"
-                    className="dropdown-item text-danger"
-                    onClick={handleDeletePost}
-                  >
-                    <i className="fa fa-trash me-2" />
-                    Excluir
-                  </button>
-                </li>
-              </ul>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  };
+
+  return (
+    <>
+      <article className="sx-card sx-post-card mb-3">
+        <div className="sx-card-body pb-3">
+          {/* Post Header */}
+          <div className="d-flex align-items-start justify-content-between gap-2">
+            <div className="d-flex align-items-center gap-2 gap-sm-3 flex-grow-1 min-w-0">
+              <UserAvatar user={author} size={42} />
+              <div className="min-w-0">
+                <div className="d-flex flex-wrap align-items-center gap-2">
+                  <Link to={`/u/${author.username}`} className="fw-semibold text-light">
+                    {author.fullname}
+                  </Link>
+                  <RankBadge xp={author.xp} compact />
+                  {targetGroup ? (
+                    <>
+                      <span className="text-secondary small">▸</span>
+                      <Link to={`/group/${targetGroup.id}`} className="fw-semibold text-danger small">
+                        {targetGroup.title}
+                      </Link>
+                    </>
+                  ) : targetOwner ? (
+                    <>
+                      <span className="text-secondary small">▸</span>
+                      <Link to={`/u/${targetOwner.username}`} className="fw-semibold text-light small">
+                        {targetOwner.fullname}
+                      </Link>
+                    </>
+                  ) : null}
+                </div>
+                <div className="sx-meta-line" style={{ fontSize: 12.5 }}>
+                  <Link to={`/post/view/${post.id}`} className="text-secondary">
+                    {friendlyTime(post.createdAt)}
+                  </Link>
+                  <span aria-hidden="true">·</span>
+                  <span>{post.category}</span>
+                  {post.location && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span>{post.location}</span>
+                    </>
+                  )}
+                  <span aria-hidden="true">·</span>
+                  <span title={post.access === 2 ? 'Público' : 'Apenas Conexões'}>
+                    <i
+                      className={`fa ${
+                        post.access === 2 ? 'fa-globe-americas' : 'fa-user-friends'
+                      } me-1`}
+                    />
+                    {post.access === 2 ? 'Público' : 'Conexões'}
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            {canManage && (
+              <div className="dropdown">
+                <button
+                  type="button"
+                  className="sx-icon-btn"
+                  data-bs-toggle="dropdown"
+                  aria-expanded="false"
+                  aria-label="Opções da publicação"
+                >
+                  <i className="fa fa-ellipsis" />
+                </button>
+                <ul className="dropdown-menu dropdown-menu-end">
+                  <li>
+                    <button
+                      type="button"
+                      className="dropdown-item"
+                      onClick={() => {
+                        setEditText(post.text);
+                        setEditCode(post.codeSnippet);
+                        setEditing(true);
+                        setConfirmDeletePost(false);
+                      }}
+                    >
+                      <i className="fa fa-pen me-2" />
+                      Editar publicação
+                    </button>
+                  </li>
+                  <li>
+                    <button
+                      type="button"
+                      className="dropdown-item text-danger"
+                      onClick={() => setConfirmDeletePost(true)}
+                    >
+                      <i className="fa fa-trash me-2" />
+                      Excluir publicação
+                    </button>
+                  </li>
+                </ul>
+              </div>
+            )}
+          </div>
+
+          {confirmDeletePost && (
+            <div
+              className="mt-3 p-3 rounded-3 d-flex flex-wrap align-items-center justify-content-between gap-2"
+              style={{
+                background: 'rgba(220,38,38,0.1)',
+                border: '1px solid rgba(220,38,38,0.35)',
+              }}
+            >
+              <span className="small text-light">Confirmar exclusão definitiva desta publicação?</span>
+              <div className="d-flex gap-2">
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => setConfirmDeletePost(false)}
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-danger btn-sm"
+                  onClick={handleDeletePost}
+                >
+                  Excluir
+                </button>
+              </div>
             </div>
           )}
-        </div>
 
-        {errorMsg && <div className="alert alert-danger py-2 small mt-3 mb-0">{errorMsg}</div>}
+          {errorMsg && <div className="alert alert-danger py-2 small mt-3 mb-0">{errorMsg}</div>}
 
-        {editing ? (
-          <form onSubmit={handleSaveEdit} className="mt-3 p-3 rounded-3" style={{ background: '#0d1118', border: '1px solid rgba(226,232,240,0.12)' }}>
-            <div className="mb-2">
-              <label className="form-label small text-secondary">Texto</label>
-              <textarea
-                className="form-control"
-                rows={3}
-                maxLength={LIMITS.POST_TEXT_MAX}
-                value={editText}
-                onChange={(e) => setEditText(e.target.value)}
-              />
-            </div>
-            <div className="mb-3">
-              <label className="form-label small text-secondary">Trecho de Código</label>
-              <textarea
-                className="form-control sx-mono"
-                rows={3}
-                maxLength={LIMITS.POST_CODE_MAX}
-                value={editCode}
-                onChange={(e) => setEditCode(e.target.value)}
-              />
-            </div>
-            <div className="d-flex gap-2 justify-content-end">
-              <button
-                type="button"
-                className="btn btn-secondary btn-sm"
-                onClick={() => setEditing(false)}
-              >
-                Cancelar
-              </button>
-              <button type="submit" className="btn btn-primary btn-sm" disabled={savingEdit}>
-                {savingEdit ? 'Salvando...' : 'Salvar'}
-              </button>
-            </div>
-          </form>
-        ) : (
-          <div className="mt-3">
-            {post.text && (
-              <p className="mb-0" style={{ color: '#e2e8f0', whiteSpace: 'pre-line' }}>
-                {post.text}
-              </p>
-            )}
-            {post.codeSnippet && (
-              <pre className="sx-code-block mb-0">
-                <code>{post.codeSnippet}</code>
-              </pre>
-            )}
-            {taggedFriends.length > 0 && (
-              <div className="small mt-2" style={{ color: '#94a3b8' }}>
-                Com:{' '}
-                {taggedFriends.map((f, idx) => (
-                  <React.Fragment key={f.uid}>
-                    <Link to={`/u/${f.username}`} className="text-light">
-                      {f.fullname}
-                    </Link>
-                    {idx < taggedFriends.length - 1 ? ', ' : ''}
-                  </React.Fragment>
-                ))}
-              </div>
-            )}
-            {post.imageUrl && (
-              <div
-                className="mt-3 rounded overflow-hidden border"
-                style={{ borderColor: 'rgba(226,232,240,0.1)' }}
-              >
-                <img
-                  src={post.imageUrl}
-                  className="img-fluid w-100"
-                  style={{ maxHeight: 520, objectFit: 'contain', background: '#07090d' }}
-                  alt="Evidência ou anexo da publicação"
+          {/* Post Body or Edit Mode */}
+          {editing ? (
+            <form
+              onSubmit={handleSaveEdit}
+              className="mt-3 p-3 rounded-3"
+              style={{ background: '#0d1118', border: '1px solid rgba(226,232,240,0.12)' }}
+            >
+              <div className="mb-2">
+                <label className="form-label small text-secondary">Texto</label>
+                <textarea
+                  className="form-control"
+                  rows={3}
+                  maxLength={LIMITS.POST_TEXT_MAX}
+                  value={editText}
+                  onChange={(e) => setEditText(e.target.value)}
                 />
               </div>
-            )}
-          </div>
-        )}
+              <div className="mb-3">
+                <label className="form-label small text-secondary">Trecho de Código</label>
+                <textarea
+                  className="form-control sx-mono"
+                  rows={3}
+                  maxLength={LIMITS.POST_CODE_MAX}
+                  value={editCode}
+                  onChange={(e) => setEditCode(e.target.value)}
+                />
+              </div>
+              <div className="d-flex gap-2 justify-content-end">
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => setEditing(false)}
+                >
+                  Cancelar
+                </button>
+                <button type="submit" className="btn btn-primary btn-sm" disabled={savingEdit}>
+                  {savingEdit ? 'Salvando...' : 'Salvar'}
+                </button>
+              </div>
+            </form>
+          ) : (
+            <div className="mt-3">
+              {post.text && (
+                <p
+                  className="mb-0"
+                  style={{ color: '#e2e8f0', whiteSpace: 'pre-line', fontSize: 15, lineHeight: 1.55 }}
+                >
+                  {post.text}
+                </p>
+              )}
+              {post.codeSnippet && (
+                <pre className="sx-code-block mb-0">
+                  <code>{post.codeSnippet}</code>
+                </pre>
+              )}
+              {taggedFriends.length > 0 && (
+                <div className="small mt-2" style={{ color: '#94a3b8' }}>
+                  Com:{' '}
+                  {taggedFriends.map((f, idx) => (
+                    <React.Fragment key={f.uid}>
+                      <Link to={`/u/${f.username}`} className="text-light fw-medium">
+                        {f.fullname}
+                      </Link>
+                      {idx < taggedFriends.length - 1 ? ', ' : ''}
+                    </React.Fragment>
+                  ))}
+                </div>
+              )}
+              {post.imageUrl && (
+                <div
+                  className="sx-post-image-frame"
+                  onClick={() => setLightboxOpen(true)}
+                  role="button"
+                  tabIndex={0}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      setLightboxOpen(true);
+                    }
+                  }}
+                  aria-label="Ampliar imagem da publicação"
+                >
+                  <img
+                    src={post.imageUrl}
+                    loading="lazy"
+                    decoding="async"
+                    alt="Evidência ou anexo da publicação"
+                  />
+                </div>
+              )}
+            </div>
+          )}
 
-        <div
-          className="d-flex justify-content-between align-items-center mt-3 small"
-          style={{ color: '#94a3b8' }}
-        >
-          <div>
-            {totalReactions > 0 && (
-              <>
-                {(Object.entries(reactionCounts) as [ReactionType, number][])
-                  .filter(([, count]) => count > 0)
-                  .map(([key]) => REACTION_META[key]?.icon)
-                  .join(' ')}{' '}
-                <span className="tabular-nums">
-                  {totalReactions} reaç{totalReactions === 1 ? 'ão' : 'ões'}
-                </span>
-              </>
-            )}
-          </div>
-          <div>
-            {comments.length > 0 && (
-              <span className="tabular-nums">
-                {comments.length} comentário{comments.length === 1 ? '' : 's'}
-              </span>
-            )}
-          </div>
-        </div>
+          {/* Reactions & Comments Summary Bar */}
+          {(totalReactions > 0 || comments.length > 0) && (
+            <div className="sx-post-counts">
+              <div className="d-flex align-items-center gap-2">
+                {totalReactions > 0 && (
+                  <>
+                    <span className="sx-reaction-stack">
+                      {activeReactionEntries.slice(0, 3).map(([key]) => (
+                        <span key={key} className="sx-reaction-dot" aria-hidden="true">
+                          {REACTION_META[key]?.icon}
+                        </span>
+                      ))}
+                    </span>
+                    <span className="tabular-nums">
+                      {totalReactions} {totalReactions === 1 ? 'reação' : 'reações'}
+                    </span>
+                  </>
+                )}
+              </div>
+              <div>
+                {comments.length > 0 && (
+                  <button
+                    type="button"
+                    className="btn btn-link btn-sm p-0 text-secondary text-decoration-none tabular-nums"
+                    onClick={() => setCommentsOpen((v) => !v)}
+                  >
+                    {comments.length} comentário{comments.length === 1 ? '' : 's'}
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
 
-        <div className="sx-post-actions">
-          <div className="sx-reaction-wrapper">
-            <div className="sx-reactions-panel">
-              {(Object.entries(REACTION_META) as [ReactionType, { icon: string; label: string }][]).map(
-                ([rk, meta]) => (
+          {/* Facebook-style 3-Button Action Dock */}
+          <div className="sx-post-actions mt-2">
+            <div
+              ref={reactionRef}
+              className="sx-reaction-wrapper"
+              onTouchStart={() => {
+                longPressTimerRef.current = window.setTimeout(() => {
+                  setReactionsOpen(true);
+                }, 400);
+              }}
+              onTouchEnd={() => {
+                if (longPressTimerRef.current) {
+                  window.clearTimeout(longPressTimerRef.current);
+                  longPressTimerRef.current = null;
+                }
+              }}
+              onTouchMove={() => {
+                if (longPressTimerRef.current) {
+                  window.clearTimeout(longPressTimerRef.current);
+                  longPressTimerRef.current = null;
+                }
+              }}
+            >
+              <div
+                className={`sx-reactions-panel ${reactionsOpen ? 'open' : ''}`}
+                role="menu"
+                aria-label="Reações disponíveis"
+              >
+                {(
+                  Object.entries(REACTION_META) as [
+                    ReactionType,
+                    { icon: string; label: string },
+                  ][]
+                ).map(([rk, meta]) => (
                   <button
                     key={rk}
                     type="button"
-                    className="sx-reaction-choice"
-                    onClick={() => handleReact(rk)}
+                    className={`sx-reaction-choice ${activeViewerReaction === rk ? 'active' : ''}`}
+                    onClick={() => {
+                      setReactionsOpen(false);
+                      handleReact(rk);
+                    }}
                     disabled={reacting}
+                    title={meta.label}
                   >
-                    {meta.icon} {meta.label}
+                    <span>{meta.icon}</span>
+                    <span className="d-none d-sm-inline">{meta.label}</span>
                   </button>
-                )
-              )}
+                ))}
+              </div>
+
+              <button
+                type="button"
+                className={`sx-post-action-btn post-control-like ${
+                  activeViewerReaction ? 'reacted' : ''
+                }`}
+                onClick={() => {
+                  setReactionsOpen(false);
+                  handleReact(activeViewerReaction || 'like');
+                }}
+                disabled={reacting}
+              >
+                {activeViewerReaction && REACTION_META[activeViewerReaction] ? (
+                  <>
+                    <span aria-hidden="true">{REACTION_META[activeViewerReaction].icon}</span>
+                    <span>{REACTION_META[activeViewerReaction].label}</span>
+                  </>
+                ) : (
+                  <>
+                    <i className="fa fa-thumbs-up" />
+                    <span>Curtir</span>
+                  </>
+                )}
+              </button>
+
+              <button
+                type="button"
+                className="sx-reaction-more-btn"
+                aria-label="Escolher outra reação"
+                aria-expanded={reactionsOpen}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setReactionsOpen((prev) => !prev);
+                }}
+              >
+                <i className="fa fa-chevron-up" style={{ fontSize: 10 }} />
+              </button>
             </div>
+
             <button
               type="button"
-              className={`sx-post-action-btn post-control-like ${viewerReaction ? 'reacted' : ''}`}
-              onClick={() => handleReact(viewerReaction || 'like')}
-              disabled={reacting}
+              className="sx-post-action-btn"
+              onClick={handleFocusComment}
             >
-              <i className="fa fa-thumbs-up" />
-              <span>
-                {viewerReaction && REACTION_META[viewerReaction]
-                  ? `${REACTION_META[viewerReaction].icon} ${REACTION_META[viewerReaction].label}`
-                  : 'Apoiar'}
-              </span>
+              <i className="fa fa-comment" />
+              <span>Comentar</span>
+            </button>
+
+            <button
+              type="button"
+              className={`sx-post-action-btn ${copiedLink ? 'reacted' : ''}`}
+              onClick={handleCopyPermalink}
+            >
+              <i className={`fa ${copiedLink ? 'fa-check' : 'fa-share'}`} />
+              <span>{copiedLink ? 'Copiado!' : 'Compartilhar'}</span>
             </button>
           </div>
 
-          <button
-            type="button"
-            className="sx-post-action-btn"
-            onClick={() => commentInputRef.current?.focus()}
-          >
-            <i className="fa fa-comment" />
-            <span>Comentar</span>
-          </button>
-        </div>
-
-        <div
-          className="mt-3 pt-2 border-top"
-          style={{ borderColor: 'rgba(226,232,240,0.08)' }}
-        >
-          {comments.map((c) => (
-            <div key={c.id} className="d-flex align-items-start gap-2 py-2">
-              <UserAvatar user={c.author} size={30} className="rounded object-fit-cover mt-1" />
-              <div
-                className="flex-grow-1 min-w-0 px-3 py-2 rounded-3"
-                style={{ background: '#0d1118', border: '1px solid rgba(226,232,240,0.08)' }}
-              >
-                <div className="d-flex justify-content-between align-items-center flex-wrap gap-1">
-                  <div className="d-flex align-items-center gap-2 flex-wrap min-w-0">
-                    <Link to={`/u/${c.author.username}`} className="fw-semibold small text-light">
-                      {c.author.fullname}
-                    </Link>
-                    <RankBadge xp={c.author.xp} compact />
-                  </div>
-                  <span style={{ fontSize: 11, color: '#94a3b8' }}>
-                    {friendlyTime(c.createdAt)}
-                  </span>
-                </div>
-                <div className="small mt-1" style={{ color: '#cbd5e1', overflowWrap: 'anywhere' }}>
-                  {c.text}
-                </div>
-              </div>
-              {(profile.uid === c.authorUid || isAdmin) && (
+          {/* Threaded Comments Section */}
+          {commentsOpen && (
+            <div className="sx-comments-section">
+              {hiddenRootCount > 0 && (
                 <button
                   type="button"
-                  className="btn btn-link btn-sm text-secondary p-1"
-                  title="Excluir comentário"
-                  onClick={() => handleDeleteComment(c.id)}
+                  className="btn btn-link btn-sm p-0 mb-2 text-secondary fw-semibold text-decoration-none"
+                  onClick={() => setShowAllComments(true)}
                 >
-                  <i className="fa fa-times" />
+                  Ver mais {hiddenRootCount} comentário{hiddenRootCount === 1 ? '' : 's'}
                 </button>
               )}
-            </div>
-          ))}
 
-          <form onSubmit={handleCommentSubmit} className="d-flex align-items-center gap-2 pt-2">
-            <img
-              src={profile.avatarUrl}
-              width={30}
-              height={30}
-              className="rounded object-fit-cover flex-shrink-0"
-              alt={profile.fullname}
-            />
-            <input
-              ref={commentInputRef}
-              type="text"
-              className="form-control form-control-sm min-w-0"
-              maxLength={LIMITS.COMMENT_TEXT_MAX}
-              placeholder="Escreva um comentário técnico..."
-              value={commentText}
-              onChange={(e) => setCommentText(e.target.value)}
-              required
-            />
-            <button
-              type="submit"
-              className="btn btn-primary btn-sm px-3 text-nowrap flex-shrink-0"
-              disabled={submittingComment}
-            >
-              {submittingComment ? '...' : 'Enviar'}
-            </button>
-          </form>
+              {visibleRootComments.map((root) => {
+                const replies = repliesByRootId.get(root.id) || [];
+                const threadOpen = expandedThreads[root.id] ?? replies.length <= 1;
+                const isReplyingHere = replyTarget?.rootCommentId === root.id;
+
+                return (
+                  <div key={root.id}>
+                    {renderCommentNode(root, root.id, false)}
+
+                    {(replies.length > 0 || isReplyingHere) && (
+                      <div className="sx-comment-thread">
+                        {replies.length > 1 && !threadOpen ? (
+                          <button
+                            type="button"
+                            className="btn btn-link btn-sm p-0 mb-2 text-secondary fw-semibold text-decoration-none"
+                            onClick={() =>
+                              setExpandedThreads((prev) => ({ ...prev, [root.id]: true }))
+                            }
+                          >
+                            <i className="fa fa-reply fa-flip-horizontal me-1" />
+                            Ver {replies.length} resposta{replies.length === 1 ? '' : 's'}
+                          </button>
+                        ) : (
+                          replies.map((reply) => renderCommentNode(reply, root.id, true))
+                        )}
+
+                        {isReplyingHere && (
+                          <form onSubmit={handleReplySubmit} className="mt-2 mb-1">
+                            <div className="d-flex justify-content-between align-items-center mb-1 px-1">
+                              <span className="small text-secondary" style={{ fontSize: 11.5 }}>
+                                Respondendo a{' '}
+                                <strong className="text-light">{replyTarget.authorName}</strong>
+                              </span>
+                              <button
+                                type="button"
+                                className="btn btn-link btn-sm p-0 text-secondary text-decoration-none"
+                                style={{ fontSize: 11.5 }}
+                                onClick={() => {
+                                  setReplyTarget(null);
+                                  setReplyText('');
+                                }}
+                              >
+                                Cancelar
+                              </button>
+                            </div>
+                            <div className="sx-comment-input-bar">
+                              <UserAvatar
+                                user={profile}
+                                size={26}
+                                className="rounded-circle object-fit-cover flex-shrink-0"
+                              />
+                              <div className="sx-comment-input-pill">
+                                <input
+                                  ref={replyInputRef}
+                                  type="text"
+                                  maxLength={LIMITS.COMMENT_TEXT_MAX}
+                                  placeholder={`Responder @${replyTarget.mentionUsername}...`}
+                                  value={replyText}
+                                  onChange={(e) => setReplyText(e.target.value)}
+                                  required
+                                />
+                                <button
+                                  type="submit"
+                                  className="sx-comment-send-btn"
+                                  style={{ width: 30, height: 30 }}
+                                  disabled={submittingReply || !replyText.trim()}
+                                  aria-label="Enviar resposta"
+                                >
+                                  <i
+                                    className={`fa ${submittingReply ? 'fa-spinner fa-spin' : 'fa-paper-plane'}`}
+                                    style={{ fontSize: 12 }}
+                                  />
+                                </button>
+                              </div>
+                            </div>
+                          </form>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+
+              {/* Main Facebook-style Pill Comment Input */}
+              <form onSubmit={handleCommentSubmit} className="sx-comment-input-bar pt-1">
+                <UserAvatar
+                  user={profile}
+                  size={32}
+                  className="rounded-circle object-fit-cover flex-shrink-0"
+                />
+                <div className="sx-comment-input-pill">
+                  <input
+                    ref={commentInputRef}
+                    type="text"
+                    maxLength={LIMITS.COMMENT_TEXT_MAX}
+                    placeholder="Escreva um comentário..."
+                    value={commentText}
+                    onChange={(e) => setCommentText(e.target.value)}
+                    required
+                  />
+                  <button
+                    type="submit"
+                    className="sx-comment-send-btn"
+                    disabled={submittingComment || !commentText.trim()}
+                    aria-label="Enviar comentário"
+                  >
+                    <i
+                      className={`fa ${submittingComment ? 'fa-spinner fa-spin' : 'fa-paper-plane'}`}
+                      style={{ fontSize: 13 }}
+                    />
+                  </button>
+                </div>
+              </form>
+            </div>
+          )}
         </div>
-      </div>
-    </article>
+      </article>
+
+      {lightboxOpen && post.imageUrl && (
+        <div
+          className="sx-lightbox-backdrop"
+          onClick={() => setLightboxOpen(false)}
+          role="dialog"
+          aria-modal="true"
+          aria-label="Visualização da imagem"
+        >
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm position-fixed top-0 end-0 m-3"
+            onClick={() => setLightboxOpen(false)}
+            aria-label="Fechar imagem"
+          >
+            <i className="fa fa-times me-1" />
+            Fechar
+          </button>
+          <img
+            src={post.imageUrl}
+            alt="Evidência ampliada"
+            className="sx-lightbox-img"
+            onClick={(e) => e.stopPropagation()}
+          />
+        </div>
+      )}
+    </>
   );
 };

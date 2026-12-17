@@ -1,17 +1,15 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { RankBadge, UserAvatar } from '../components/UserIdentity';
-import { useFirebase } from '../context/FirebaseContext';
+import { useAuth } from '../context/AuthContext';
 import {
   completeTrainingLesson,
   createTrainingLesson,
   deleteTrainingEnvironment,
   deleteTrainingLesson,
   enrollInTraining,
-  fetchTrainingEnrollment,
-  fetchTrainingEnvironmentById,
+  fetchTrainingWorkspace,
   fetchUsersMap,
-  listTrainingLessons,
   updateTrainingEnvironment,
   updateTrainingLesson,
   uploadImageFile,
@@ -36,7 +34,7 @@ import type {
 export const TrainingWorkspacePage: React.FC = () => {
   const { id = '' } = useParams();
   const navigate = useNavigate();
-  const { profile, isAdmin, refreshProfile } = useFirebase();
+  const { profile, isAdmin, refreshProfile } = useAuth();
 
   const [env, setEnv] = useState<TrainingEnvironment | null>(null);
   const [instructor, setInstructor] = useState<UserProfile | null>(null);
@@ -84,12 +82,13 @@ export const TrainingWorkspacePage: React.FC = () => {
     setLoading(true);
     setError(null);
     try {
-      const foundEnv = await fetchTrainingEnvironmentById(id);
-      if (!foundEnv) {
+      const data = await fetchTrainingWorkspace(id);
+      if (!data) {
         setEnv(null);
         setLoading(false);
         return;
       }
+      const { env: foundEnv, lessons: lessonList, enrollment: enrollDoc } = data;
       setEnv(foundEnv);
       setEnvTitle(foundEnv.title);
       setEnvSummary(foundEnv.summary);
@@ -98,11 +97,7 @@ export const TrainingWorkspacePage: React.FC = () => {
       setEnvMinutes(foundEnv.estimatedMinutes);
       setEnvVisibility(foundEnv.visibility);
 
-      const [lessonList, usersMap, enrollDoc] = await Promise.all([
-        listTrainingLessons(foundEnv.id),
-        fetchUsersMap([foundEnv.instructorUid]),
-        fetchTrainingEnrollment(foundEnv.id, profile.uid).catch(() => null),
-      ]);
+      const usersMap = await fetchUsersMap([foundEnv.instructorUid]);
 
       setLessons(lessonList);
       setInstructor(usersMap.get(foundEnv.instructorUid) || null);
@@ -245,9 +240,7 @@ export const TrainingWorkspacePage: React.FC = () => {
         });
         setActiveLessonId(editingLessonId);
       } else {
-        const newLessonId = await createTrainingLesson({
-          envId: env.id,
-          instructorUid: profile.uid,
+        const newLessonId = await createTrainingLesson(env.id, {
           orderIndex: lessonOrder,
           moduleName: lessonModule,
           title: lessonTitle,
@@ -305,7 +298,7 @@ export const TrainingWorkspacePage: React.FC = () => {
     setBusyAction(true);
     setError(null);
     try {
-      await enrollInTraining(env.id, profile.uid);
+      await enrollInTraining(env.id);
       await loadWorkspace();
     } catch (err) {
       setError(formatReadableError(err));
@@ -334,14 +327,9 @@ export const TrainingWorkspacePage: React.FC = () => {
     setCompletionNotice(null);
     try {
       if (!enrollment) {
-        await enrollInTraining(env.id, profile.uid);
+        await enrollInTraining(env.id);
       }
-      const res = await completeTrainingLesson({
-        envId: env.id,
-        lesson: activeLesson,
-        totalLessons: lessons.length,
-        uid: profile.uid,
-      });
+      const res = await completeTrainingLesson(env.id, activeLesson.id);
       if (res.earnedXp > 0) {
         setCompletionNotice(
           res.completedCourseNow
@@ -382,9 +370,18 @@ export const TrainingWorkspacePage: React.FC = () => {
             <button
               type="button"
               className="btn btn-secondary btn-sm text-danger"
+              disabled={busyAction}
               onClick={async () => {
-                await deleteTrainingEnvironment(env.id);
-                navigate('/training');
+                setBusyAction(true);
+                setError(null);
+                try {
+                  await deleteTrainingEnvironment(env.id);
+                  navigate('/training');
+                } catch (err) {
+                  setError(formatReadableError(err));
+                } finally {
+                  setBusyAction(false);
+                }
               }}
             >
               Excluir Ambiente
@@ -442,6 +439,29 @@ export const TrainingWorkspacePage: React.FC = () => {
       <div className="row g-4">
         {/* Left/Main Learning & Instructor Zone (65%) */}
         <div className="col-lg-8">
+          {mode === 'learn' && lessons.length > 1 && (
+            <div className="d-lg-none mb-3">
+              <label htmlFor="mobile-lesson-select" className="form-label small text-secondary mb-1">
+                Navegar entre aulas ({lessons.length})
+              </label>
+              <select
+                id="mobile-lesson-select"
+                className="form-select form-select-sm"
+                value={activeLesson?.id || ''}
+                onChange={(e) => setActiveLessonId(e.target.value)}
+              >
+                {lessons.map((lesson) => {
+                  const done = completedIds.has(lesson.id);
+                  return (
+                    <option key={lesson.id} value={lesson.id}>
+                      {done ? '✓ ' : ''}
+                      {lesson.orderIndex}. {lesson.title} (+{lesson.xpReward} XP)
+                    </option>
+                  );
+                })}
+              </select>
+            </div>
+          )}
           {mode === 'editEnv' && isInstructor ? (
             <div className="sx-card">
               <div className="sx-card-header">Editar Configurações do Ambiente</div>
@@ -556,7 +576,7 @@ export const TrainingWorkspacePage: React.FC = () => {
               <div className="sx-card-body">
                 <form onSubmit={handleSaveLesson}>
                   <div className="row g-3">
-                    <div className="col-md-5">
+                    <div className="col-12 col-md-5">
                       <label className="form-label small text-secondary">Módulo</label>
                       <input
                         type="text"
@@ -567,7 +587,7 @@ export const TrainingWorkspacePage: React.FC = () => {
                         required
                       />
                     </div>
-                    <div className="col-md-2">
+                    <div className="col-6 col-md-2">
                       <label className="form-label small text-secondary">Ordem</label>
                       <input
                         type="number"
@@ -579,7 +599,7 @@ export const TrainingWorkspacePage: React.FC = () => {
                         required
                       />
                     </div>
-                    <div className="col-md-3">
+                    <div className="col-6 col-md-3">
                       <label className="form-label small text-secondary">Formato</label>
                       <select
                         className="form-select"
@@ -592,7 +612,7 @@ export const TrainingWorkspacePage: React.FC = () => {
                         <option value="quiz">Avaliação Técnica</option>
                       </select>
                     </div>
-                    <div className="col-md-2">
+                    <div className="col-6 col-md-2">
                       <label className="form-label small text-secondary">XP (10–100)</label>
                       <input
                         type="number"
@@ -733,14 +753,14 @@ export const TrainingWorkspacePage: React.FC = () => {
           ) : (
             <div className="sx-card">
               <div className="sx-card-header d-flex flex-wrap align-items-center justify-content-between gap-2">
-                <div>
+                <div className="min-w-0">
                   <span className="small text-secondary d-block">{activeLesson.moduleName}</span>
                   <span>
                     <i className={`fa ${LESSON_TYPE_META[activeLesson.lessonType].icon} text-danger me-2`} />
                     {activeLesson.orderIndex}. {activeLesson.title}
                   </span>
                 </div>
-                <div className="d-flex align-items-center gap-2">
+                <div className="d-flex flex-wrap align-items-center gap-2">
                   <span className="small tabular-nums text-danger fw-semibold">
                     +{activeLesson.xpReward} XP
                   </span>
@@ -756,9 +776,18 @@ export const TrainingWorkspacePage: React.FC = () => {
                       <button
                         type="button"
                         className="btn btn-secondary btn-sm text-danger"
+                        disabled={busyAction}
                         onClick={async () => {
-                          await deleteTrainingLesson(env.id, activeLesson.id);
-                          await loadWorkspace();
+                          setBusyAction(true);
+                          setError(null);
+                          try {
+                            await deleteTrainingLesson(env.id, activeLesson.id);
+                            await loadWorkspace();
+                          } catch (err) {
+                            setError(formatReadableError(err));
+                          } finally {
+                            setBusyAction(false);
+                          }
                         }}
                       >
                         Excluir
@@ -785,6 +814,8 @@ export const TrainingWorkspacePage: React.FC = () => {
                     <img
                       src={activeLesson.imageUrl}
                       alt={activeLesson.title}
+                      loading="lazy"
+                      decoding="async"
                       className="img-fluid rounded border"
                       style={{ maxHeight: 440, objectFit: 'contain' }}
                     />

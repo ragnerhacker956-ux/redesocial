@@ -1,11 +1,11 @@
 import React, { useEffect, useState } from 'react';
 import { Link, useLocation } from 'react-router-dom';
-import { useFirebase } from '../context/FirebaseContext';
+import { useAuth } from '../context/AuthContext';
 import { Sidebar } from './Sidebar';
 import { Topbar } from './Topbar';
 
 export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const { profile, siteSettings } = useFirebase();
+  const { profile, siteSettings, unreadMessagesCount } = useAuth();
   const location = useLocation();
   const [desktopClosed, setDesktopClosed] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
@@ -33,10 +33,12 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
     }
   };
 
+  const currentPath = location.pathname;
+
   return (
     <>
       <Topbar onToggleSidebar={handleToggleSidebar} />
-      <div className="sx-shell">
+      <div className={`sx-shell ${profile ? 'sx-shell-with-bottom-nav' : ''}`}>
         {profile && mobileOpen && (
           <div
             className="sx-sidebar-backdrop d-lg-none"
@@ -56,7 +58,12 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
             profile && !desktopClosed ? 'sx-main-with-sidebar' : 'sx-main-full'
           }`}
         >
-          {children}
+          <div
+            key={currentPath.split('/').slice(0, 2).join('/') || '/'}
+            className="sx-page-enter"
+          >
+            {children}
+          </div>
         </main>
         <footer
           className={`py-4 mt-5 border-top ${
@@ -68,7 +75,7 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
             <div>
               © {new Date().getFullYear()} {siteSettings.siteName} · Protect · Detect · Prevent
             </div>
-            <div className="d-flex gap-4">
+            <div className="d-flex flex-wrap gap-3 gap-sm-4">
               <Link to="/site/about" className="text-secondary">
                 Sobre
               </Link>
@@ -81,6 +88,50 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
             </div>
           </div>
         </footer>
+        {profile && (
+          <nav className="sx-bottom-nav d-lg-none" aria-label="Navegação rápida mobile">
+            <Link
+              to="/home"
+              className={`sx-bottom-nav-item ${currentPath === '/home' ? 'active' : ''}`}
+            >
+              <i className="fa fa-house" />
+              <span>Feed</span>
+            </Link>
+            <Link
+              to="/training"
+              className={`sx-bottom-nav-item ${currentPath.startsWith('/training') ? 'active' : ''}`}
+            >
+              <i className="fa fa-graduation-cap" />
+              <span>Academia</span>
+            </Link>
+            <Link
+              to="/lab"
+              className={`sx-bottom-nav-item ${currentPath.startsWith('/lab') ? 'active' : ''}`}
+            >
+              <i className="fa fa-terminal" />
+              <span>Laboratório</span>
+            </Link>
+            <Link
+              to="/messages/all"
+              className={`sx-bottom-nav-item ${currentPath.startsWith('/messages') ? 'active' : ''}`}
+            >
+              <i className="fa fa-envelope" />
+              <span>Mensagens</span>
+              {unreadMessagesCount > 0 && (
+                <span className="sx-bottom-nav-badge">{unreadMessagesCount}</span>
+              )}
+            </Link>
+            <button
+              type="button"
+              className={`sx-bottom-nav-item ${mobileOpen ? 'active' : ''}`}
+              onClick={handleToggleSidebar}
+              aria-label="Abrir menu completo"
+            >
+              <i className={`fa ${mobileOpen ? 'fa-xmark' : 'fa-bars'}`} />
+              <span>Menu</span>
+            </button>
+          </nav>
+        )}
       </div>
     </>
   );

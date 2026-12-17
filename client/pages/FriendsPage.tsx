@@ -1,12 +1,11 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { RankBadge, UserAvatar } from '../components/UserIdentity';
-import { useFirebase } from '../context/FirebaseContext';
+import { useAuth } from '../context/AuthContext';
 import {
   acceptFriendRequest,
+  fetchFriendRequests,
   fetchFriendsUids,
-  fetchIncomingFriendRequests,
-  fetchOutgoingFriendRequests,
   fetchUsersMap,
   listPublicUsers,
   removeConnection,
@@ -16,11 +15,12 @@ import { formatReadableError } from '../lib/validation';
 import type { UserProfile } from '../types/solvex';
 
 export const FriendsPage: React.FC = () => {
-  const { profile, refreshSidebarData } = useFirebase();
+  const { profile, refreshSidebarData } = useAuth();
   const [friends, setFriends] = useState<UserProfile[]>([]);
   const [requests, setRequests] = useState<UserProfile[]>([]);
   const [suggestions, setSuggestions] = useState<UserProfile[]>([]);
   const [outgoingUids, setOutgoingUids] = useState<Set<string>>(new Set());
+  const [busyUid, setBusyUid] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -28,28 +28,27 @@ export const FriendsPage: React.FC = () => {
     if (!profile) return;
     setError(null);
     try {
-      const [friendUids, incomingReqs, outgoingReqs, allUsers] = await Promise.all([
+      const [friendUids, reqData, allUsers] = await Promise.all([
         fetchFriendsUids(profile.uid),
-        fetchIncomingFriendRequests(profile.uid),
-        fetchOutgoingFriendRequests(profile.uid),
+        fetchFriendRequests(),
         listPublicUsers(60),
       ]);
 
       const [friendsMap, reqUsersMap] = await Promise.all([
         fetchUsersMap(friendUids),
-        fetchUsersMap(incomingReqs.map((r) => r.fromUid)),
+        fetchUsersMap(reqData.incoming.map((r) => r.fromUid)),
       ]);
 
-      const incomingUidSet = new Set(incomingReqs.map((r) => r.fromUid));
+      const incomingUidSet = new Set(reqData.incoming.map((r) => r.fromUid));
       const friendUidSet = new Set(friendUids);
 
       setFriends(Array.from(friendsMap.values()));
       setRequests(
-        incomingReqs
+        reqData.incoming
           .map((r) => reqUsersMap.get(r.fromUid))
           .filter((u): u is UserProfile => Boolean(u))
       );
-      setOutgoingUids(new Set(outgoingReqs.map((r) => r.toUid)));
+      setOutgoingUids(new Set(reqData.outgoing.map((r) => r.toUid)));
       setSuggestions(
         allUsers.filter(
           (u) => u.uid !== profile.uid && !friendUidSet.has(u.uid) && !incomingUidSet.has(u.uid)
@@ -67,6 +66,20 @@ export const FriendsPage: React.FC = () => {
   }, [loadData]);
 
   if (!profile) return null;
+
+  const runAction = async (targetUid: string, fn: () => Promise<void>, withSidebar = false) => {
+    if (busyUid) return;
+    setBusyUid(targetUid);
+    setError(null);
+    try {
+      await fn();
+      await (withSidebar ? Promise.all([loadData(), refreshSidebarData()]) : loadData());
+    } catch (err) {
+      setError(formatReadableError(err));
+    } finally {
+      setBusyUid(null);
+    }
+  };
 
   return (
     <div className="container-xl py-4">
@@ -110,20 +123,16 @@ export const FriendsPage: React.FC = () => {
                         <button
                           type="button"
                           className="btn btn-primary btn-sm"
-                          onClick={async () => {
-                            await acceptFriendRequest(u.uid, profile);
-                            await Promise.all([loadData(), refreshSidebarData()]);
-                          }}
+                          disabled={busyUid === u.uid}
+                          onClick={() => runAction(u.uid, () => acceptFriendRequest(u.uid), true)}
                         >
                           Aceitar
                         </button>
                         <button
                           type="button"
                           className="btn btn-secondary btn-sm"
-                          onClick={async () => {
-                            await removeConnection(u.uid, profile.uid);
-                            await Promise.all([loadData(), refreshSidebarData()]);
-                          }}
+                          disabled={busyUid === u.uid}
+                          onClick={() => runAction(u.uid, () => removeConnection(u.uid), true)}
                         >
                           Recusar
                         </button>
@@ -146,12 +155,12 @@ export const FriendsPage: React.FC = () => {
                     {friends.map((fr) => (
                       <div key={fr.uid} className="col-md-6">
                         <div
-                          className="p-3 rounded-3 d-flex align-items-center justify-content-between gap-2"
+                          className="p-3 rounded-3 d-flex align-items-center justify-content-between gap-2 min-w-0"
                           style={{ border: '1px solid rgba(226,232,240,0.08)' }}
                         >
-                          <div className="d-flex align-items-center gap-2 overflow-hidden">
+                          <div className="d-flex align-items-center gap-2 overflow-hidden min-w-0">
                             <UserAvatar user={fr} size={44} />
-                            <div className="overflow-hidden">
+                            <div className="overflow-hidden min-w-0">
                               <Link
                                 to={`/u/${fr.username}`}
                                 className="fw-semibold d-block text-truncate text-light"
@@ -167,10 +176,8 @@ export const FriendsPage: React.FC = () => {
                           <button
                             type="button"
                             className="btn btn-secondary btn-sm flex-shrink-0"
-                            onClick={async () => {
-                              await removeConnection(profile.uid, fr.uid);
-                              await Promise.all([loadData(), refreshSidebarData()]);
-                            }}
+                            disabled={busyUid === fr.uid}
+                            onClick={() => runAction(fr.uid, () => removeConnection(fr.uid), true)}
                           >
                             Remover
                           </button>
@@ -197,12 +204,12 @@ export const FriendsPage: React.FC = () => {
                     return (
                       <div
                         key={s.uid}
-                        className="d-flex align-items-center justify-content-between py-2 border-bottom"
+                        className="d-flex align-items-center justify-content-between gap-2 py-2 border-bottom"
                         style={{ borderColor: 'rgba(226,232,240,0.08)' }}
                       >
-                        <div className="d-flex align-items-center gap-2 overflow-hidden">
+                        <div className="d-flex align-items-center gap-2 overflow-hidden min-w-0">
                           <UserAvatar user={s} size={36} />
-                          <div className="overflow-hidden">
+                          <div className="overflow-hidden min-w-0">
                             <Link
                               to={`/u/${s.username}`}
                               className="small fw-semibold d-block text-truncate text-light"
@@ -216,10 +223,8 @@ export const FriendsPage: React.FC = () => {
                           <button
                             type="button"
                             className="btn btn-secondary btn-sm flex-shrink-0"
-                            onClick={async () => {
-                              await removeConnection(profile.uid, s.uid);
-                              await loadData();
-                            }}
+                            disabled={busyUid === s.uid}
+                            onClick={() => runAction(s.uid, () => removeConnection(s.uid))}
                           >
                             Solicitado
                           </button>
@@ -227,10 +232,8 @@ export const FriendsPage: React.FC = () => {
                           <button
                             type="button"
                             className="btn btn-primary btn-sm flex-shrink-0"
-                            onClick={async () => {
-                              await sendFriendRequest(profile, s.uid);
-                              await loadData();
-                            }}
+                            disabled={busyUid === s.uid}
+                            onClick={() => runAction(s.uid, () => sendFriendRequest(s.uid))}
                           >
                             Conectar
                           </button>

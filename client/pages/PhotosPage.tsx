@@ -1,21 +1,20 @@
 import React, { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { useFirebase } from '../context/FirebaseContext';
-import { enrichWallPosts, listFeedPosts } from '../lib/solvexApi';
+import { useAuth } from '../context/AuthContext';
+import { listFeedPosts } from '../lib/solvexApi';
 import { formatReadableError } from '../lib/validation';
 import type { EnrichedPost } from '../types/solvex';
 
 export const PhotosPage: React.FC = () => {
-  const { profile } = useFirebase();
+  const { profile } = useAuth();
   const [photoPosts, setPhotoPosts] = useState<EnrichedPost[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!profile) return;
-    listFeedPosts(profile.uid)
-      .then((posts) => posts.filter((p) => Boolean(p.imageUrl)))
-      .then((filtered) => enrichWallPosts(filtered, profile.uid))
+    listFeedPosts()
+      .then((posts) => posts.filter((item) => Boolean(item.post.imageUrl)))
       .then(setPhotoPosts)
       .catch((err) => setError(formatReadableError(err)))
       .finally(() => setLoading(false));
@@ -47,6 +46,8 @@ export const PhotosPage: React.FC = () => {
                   >
                     <img
                       src={item.post.imageUrl}
+                      loading="lazy"
+                      decoding="async"
                       className="img-fluid w-100"
                       style={{ height: 220, objectFit: 'cover' }}
                       alt="Evidência técnica"

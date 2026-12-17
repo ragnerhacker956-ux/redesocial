@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { RankBadge, RankProgressCard, RankStars, UserAvatar } from '../components/UserIdentity';
-import { useFirebase } from '../context/FirebaseContext';
+import { useAuth } from '../context/AuthContext';
 import { getRankInfo, MILITARY_RANKS } from '../lib/ranks';
 import { fetchUserXpEvents, listPublicUsers } from '../lib/solvexApi';
 import { formatReadableError, friendlyTime } from '../lib/validation';
@@ -18,7 +18,7 @@ const XP_RULES = [
 ];
 
 export const RanksPage: React.FC = () => {
-  const { profile } = useFirebase();
+  const { profile } = useAuth();
   const [users, setUsers] = useState<UserProfile[]>([]);
   const [events, setEvents] = useState<XpEvent[]>([]);
   const [loading, setLoading] = useState(true);
@@ -160,19 +160,22 @@ export const RanksPage: React.FC = () => {
                 return (
                   <div
                     key={r.id}
-                    className="d-flex flex-wrap align-items-center justify-content-between gap-2 py-2 px-2 rounded-2 border-bottom"
+                    className="d-flex flex-wrap align-items-center justify-content-between gap-2 py-2 px-2 rounded-2 border-bottom sx-rank-row"
                     style={{
                       borderColor: 'rgba(226,232,240,0.06)',
                       background: isCurrent ? 'rgba(220, 38, 38, 0.1)' : 'transparent',
                     }}
                   >
                     <div className="d-flex align-items-center gap-2 gap-sm-3 min-w-0">
-                      <div className="flex-shrink-0" style={{ width: 88 }}>
-                        <RankStars rank={r} size={14} />
+                      <div
+                        className="flex-shrink-0 d-flex align-items-center"
+                        style={{ minWidth: 108 }}
+                      >
+                        <RankStars rank={r} size={17} featured />
                       </div>
                       <div className="min-w-0">
                         <div className="fw-semibold small" style={{ color: r.accentColor }}>
-                          {r.title} {isCurrent ? '(Patente Atual)' : ''}
+                          {r.title} {isCurrent ? '· Patente Atual' : ''}
                         </div>
                         <div className="small" style={{ color: '#94a3b8', fontSize: 12 }}>
                           {r.description}

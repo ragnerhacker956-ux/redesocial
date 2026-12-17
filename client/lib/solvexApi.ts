@@ -1,24 +1,4 @@
-import {
-  collection,
-  deleteDoc,
-  doc,
-  getCountFromServer,
-  getDoc,
-  getDocs,
-  increment,
-  limit,
-  onSnapshot,
-  query,
-  serverTimestamp,
-  setDoc,
-  Timestamp,
-  updateDoc,
-  where,
-  writeBatch,
-  type Unsubscribe,
-} from 'firebase/firestore';
-import { auth, db } from './firebase';
-import { handleFirestoreError, OperationType } from './firestoreErrors';
+import { supabase, supabasePublishableKey, supabaseUrl } from './supabase';
 import {
   ADMIN_EMAIL,
   DEFAULT_AVATAR,
@@ -27,8 +7,17 @@ import {
   sanitizeStr,
   USERNAME_LOWER_PATTERN,
   USERNAME_PATTERN,
+  VALID_CATEGORIES,
 } from './validation';
+import { getRankInfo, MILITARY_RANKS, ONLINE_WINDOW_SECONDS } from './ranks';
 import type {
+  AdminCategoryBreakdownItem,
+  AdminDailySeriesItem,
+  AdminDashboardData,
+  AdminModerationComment,
+  AdminModerationLog,
+  AdminRankBreakdownItem,
+  AdminUserRecord,
   Conversation,
   DirectMessage,
   EnrichedComment,
@@ -37,12 +26,13 @@ import type {
   Gender,
   Group,
   GroupInviteItem,
-  GroupMember,
+  GroupMessage,
+  GroupMessagePolicy,
+  GroupPoll,
+  GroupWorkspaceData,
   LessonType,
   NotificationItem,
   PostCategory,
-  PostComment,
-  PostReaction,
   PrivacyLevel,
   ReactionType,
   SiteSettings,
@@ -58,137 +48,215 @@ import type {
   XpEvent,
 } from '../types/solvex';
 
-function toUnixSec(value: unknown): number {
-  if (value instanceof Timestamp) return Math.floor(value.toMillis() / 1000);
-  if (typeof value === 'number') return value;
-  return Math.floor(Date.now() / 1000);
-}
+const MISSING_SCHEMA_MSG =
+  'As tabelas do Supabase ainda não foram criadas. Execute o script SQL no SQL Editor do seu projeto Supabase.';
 
-function postDocRef(postId: string, wallType?: 'user' | 'group', ownerUid?: string) {
-  if (wallType === 'group' && ownerUid) {
-    return doc(db, 'groups', ownerUid, 'posts', postId);
+function mapSupabaseError(context: string, err: unknown): never {
+  const e = err as { code?: string; message?: string; details?: string } | null;
+  const code = e?.code || '';
+  const msg = e?.message || '';
+  if (
+    code === 'PGRST205' ||
+    code === '42P01' ||
+    msg.includes('Could not find the table') ||
+    msg.includes('Could not find the function')
+  ) {
+    throw new Error(MISSING_SCHEMA_MSG);
   }
-  return doc(db, 'posts', postId);
+  console.error(`[Supabase:${context}]`, err);
+  throw new Error(msg || 'Erro ao comunicar com o Supabase.');
 }
 
-function postSubcollection(
-  postId: string,
-  sub: 'comments' | 'reactions',
-  wallType?: 'user' | 'group',
-  ownerUid?: string
-) {
-  if (wallType === 'group' && ownerUid) {
-    return collection(db, 'groups', ownerUid, 'posts', postId, sub);
+async function requireUidAndEmail(): Promise<{
+  uid: string;
+  email: string;
+  emailVerified: boolean;
+}> {
+  const { data, error } = await supabase.auth.getSession();
+  if (error || !data.session?.user) {
+    throw new Error('Faça login para continuar.');
   }
-  return collection(db, 'posts', postId, sub);
-}
-
-function mapUserProfile(data: Record<string, unknown>, id: string): UserProfile {
+  const user = data.session.user;
   return {
-    uid: String(data.uid || id),
-    username: String(data.username || ''),
-    usernameLower: String(data.usernameLower || ''),
-    firstName: String(data.firstName || ''),
-    lastName: String(data.lastName || ''),
-    fullname: String(data.fullname || ''),
-    specialty: String(data.specialty || ''),
-    gender: (data.gender as Gender) || 'other',
-    bio: String(data.bio || ''),
-    avatarUrl: String(data.avatarUrl || DEFAULT_AVATAR) || DEFAULT_AVATAR,
-    coverUrl: String(data.coverUrl || DEFAULT_COVER) || DEFAULT_COVER,
+    uid: user.id,
+    email: user.email || '',
+    emailVerified: Boolean(user.email_confirmed_at || user.confirmed_at),
+  };
+}
+
+function toUnixSec(value: string | null | undefined): number {
+  if (!value) return 0;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? Math.floor(ms / 1000) : 0;
+}
+
+interface UserRow {
+  uid: string;
+  email: string;
+  birthdate: string;
+  username: string;
+  username_lower: string;
+  first_name: string;
+  last_name: string;
+  fullname: string;
+  specialty: string;
+  gender: string;
+  bio: string;
+  avatar_url: string;
+  cover_url: string;
+  visibility: string;
+  xp: number;
+  is_admin: boolean;
+  is_suspended?: boolean;
+  moderation_note?: string;
+  last_activity: string;
+  created_at: string;
+  updated_at: string;
+}
+
+function mapUserRow(row: UserRow): UserProfile {
+  return {
+    uid: row.uid,
+    username: row.username,
+    usernameLower: row.username_lower,
+    firstName: row.first_name,
+    lastName: row.last_name,
+    fullname: row.fullname,
+    specialty: row.specialty || 'Pesquisador de Segurança',
+    gender:
+      row.gender === 'male' || row.gender === 'female' || row.gender === 'other'
+        ? row.gender
+        : 'other',
+    bio: row.bio || '',
+    avatarUrl: row.avatar_url || DEFAULT_AVATAR,
+    coverUrl: row.cover_url || DEFAULT_COVER,
     visibility: 'public',
-    xp: Math.max(0, Number(data.xp || 0)),
-    lastActivity: toUnixSec(data.lastActivity),
-    createdAt: toUnixSec(data.createdAt),
-    updatedAt: toUnixSec(data.updatedAt),
+    xp: Math.max(0, Number(row.xp) || 0),
+    isAdmin: Boolean(row.is_admin),
+    isSuspended: Boolean(row.is_suspended),
+    moderationNote: String(row.moderation_note || ''),
+    lastActivity: toUnixSec(row.last_activity),
+    createdAt: toUnixSec(row.created_at),
+    updatedAt: toUnixSec(row.updated_at),
   };
 }
 
-function mapWallPost(data: Record<string, unknown>, id: string): WallPost {
+function fallbackProfile(uid: string): UserProfile {
   return {
-    id,
-    authorUid: String(data.authorUid || ''),
-    ownerUid: String(data.ownerUid || ''),
-    wallType: data.wallType === 'group' ? 'group' : 'user',
-    category: (data.category as PostCategory) || 'Geral',
-    text: String(data.text || ''),
-    codeSnippet: String(data.codeSnippet || ''),
-    location: String(data.location || ''),
-    imageUrl: String(data.imageUrl || ''),
-    taggedUids: Array.isArray(data.taggedUids) ? data.taggedUids.map(String) : [],
-    access: Number(data.access) === 3 ? 3 : 2,
-    likesCount: Number(data.likesCount || 0),
-    commentsCount: Number(data.commentsCount || 0),
-    createdAt: toUnixSec(data.createdAt),
-    updatedAt: toUnixSec(data.updatedAt),
+    uid,
+    username: 'pesquisador',
+    usernameLower: 'pesquisador',
+    firstName: 'Pesquisador',
+    lastName: 'Solvex',
+    fullname: 'Pesquisador Solvex',
+    specialty: 'Pesquisador de Segurança',
+    gender: 'other',
+    bio: '',
+    avatarUrl: DEFAULT_AVATAR,
+    coverUrl: DEFAULT_COVER,
+    visibility: 'public',
+    xp: 0,
+    lastActivity: 0,
+    createdAt: 0,
+    updatedAt: 0,
   };
 }
 
-function mapGroup(data: Record<string, unknown>, id: string): Group {
+function mapGroupRow(row: Record<string, unknown>, isMember?: boolean): Group {
   return {
-    id,
-    ownerUid: String(data.ownerUid || ''),
-    title: String(data.title || ''),
-    description: String(data.description || ''),
-    privacy: Number(data.privacy) === 3 ? 3 : 2,
-    coverUrl: String(data.coverUrl || DEFAULT_COVER) || DEFAULT_COVER,
-    membersCount: Number(data.membersCount || 1),
-    createdAt: toUnixSec(data.createdAt),
-    updatedAt: toUnixSec(data.updatedAt),
+    id: String(row.id),
+    ownerUid: String(row.owner_uid || ''),
+    title: String(row.title || ''),
+    description: String(row.description || ''),
+    privacy: Number(row.privacy) === 2 ? 2 : 3,
+    whoCanMessage: row.who_can_message === 'admins' ? 'admins' : 'all',
+    coverUrl: String(row.cover_url || '') || DEFAULT_COVER,
+    membersCount: Math.max(1, Number(row.members_count) || 1),
+    isMember,
+    createdAt: toUnixSec(row.created_at as string),
+    updatedAt: toUnixSec(row.updated_at as string),
   };
 }
 
-function mapTrainingEnvironment(data: Record<string, unknown>, id: string): TrainingEnvironment {
+function mapConversationRow(row: Record<string, unknown>): Conversation {
   return {
-    id,
-    instructorUid: String(data.instructorUid || ''),
-    title: String(data.title || ''),
-    summary: String(data.summary || ''),
-    category: (data.category as TrainingCategory) || 'Pentest Web',
-    difficulty: (data.difficulty as TrainingDifficulty) || 'Iniciante',
-    coverUrl: String(data.coverUrl || DEFAULT_COVER) || DEFAULT_COVER,
-    estimatedMinutes: Math.max(5, Number(data.estimatedMinutes || 60)),
-    visibility: data.visibility === 'draft' ? 'draft' : 'published',
-    lessonsCount: Math.max(0, Number(data.lessonsCount || 0)),
-    studentsCount: Math.max(0, Number(data.studentsCount || 0)),
-    createdAt: toUnixSec(data.createdAt),
-    updatedAt: toUnixSec(data.updatedAt),
+    id: String(row.id),
+    participantA: String(row.participant_a || ''),
+    participantB: String(row.participant_b || ''),
+    lastMessage: String(row.last_message || ''),
+    lastSenderUid: String(row.last_sender_uid || ''),
+    unreadByA: Number(row.unread_by_a) || 0,
+    unreadByB: Number(row.unread_by_b) || 0,
+    updatedAt: toUnixSec(row.updated_at as string),
   };
 }
 
-function mapTrainingLesson(data: Record<string, unknown>, id: string): TrainingLesson {
+function mapNotificationRow(row: Record<string, unknown>): NotificationItem {
   return {
-    id,
-    envId: String(data.envId || ''),
-    instructorUid: String(data.instructorUid || ''),
-    orderIndex: Math.max(1, Number(data.orderIndex || 1)),
-    moduleName: String(data.moduleName || 'Módulo 1'),
-    title: String(data.title || ''),
-    lessonType: (data.lessonType as LessonType) || 'theory',
-    content: String(data.content || ''),
-    codeLab: String(data.codeLab || ''),
-    resourceUrl: String(data.resourceUrl || ''),
-    imageUrl: String(data.imageUrl || ''),
-    challengePrompt: String(data.challengePrompt || ''),
-    challengeAnswer: String(data.challengeAnswer || ''),
-    xpReward: Math.max(10, Math.min(100, Number(data.xpReward || 25))),
-    createdAt: toUnixSec(data.createdAt),
-    updatedAt: toUnixSec(data.updatedAt),
+    id: String(row.id),
+    ownerUid: String(row.owner_uid || ''),
+    actorUid: String(row.actor_uid || ''),
+    type: (row.type as NotificationItem['type']) || 'like:post',
+    subjectId: String(row.subject_id || ''),
+    text: String(row.text || ''),
+    url: String(row.url || '/notifications/all'),
+    viewed: Boolean(row.viewed),
+    createdAt: toUnixSec(row.created_at as string),
   };
 }
 
-function mapTrainingEnrollment(data: Record<string, unknown>, envId: string, uid: string): TrainingEnrollment {
+function mapTrainingEnvRow(row: Record<string, unknown>): TrainingEnvironment {
   return {
-    envId: String(data.envId || envId),
-    uid: String(data.uid || uid),
-    completedLessonIds: Array.isArray(data.completedLessonIds)
-      ? data.completedLessonIds.map(String)
-      : [],
-    completedCount: Math.max(0, Number(data.completedCount || 0)),
-    progressPct: Math.max(0, Math.min(100, Number(data.progressPct || 0))),
-    isCompleted: Boolean(data.isCompleted),
-    enrolledAt: toUnixSec(data.enrolledAt),
-    updatedAt: toUnixSec(data.updatedAt),
+    id: String(row.id),
+    instructorUid: String(row.instructor_uid || ''),
+    title: String(row.title || ''),
+    summary: String(row.summary || ''),
+    category: (row.category as TrainingCategory) || 'Pentest Web',
+    difficulty: (row.difficulty as TrainingDifficulty) || 'Iniciante',
+    coverUrl: String(row.cover_url || '') || DEFAULT_COVER,
+    estimatedMinutes: Number(row.estimated_minutes) || 60,
+    visibility: row.visibility === 'draft' ? 'draft' : 'published',
+    lessonsCount: Number(row.lessons_count) || 0,
+    studentsCount: Number(row.students_count) || 0,
+    createdAt: toUnixSec(row.created_at as string),
+    updatedAt: toUnixSec(row.updated_at as string),
+  };
+}
+
+function mapTrainingLessonRow(row: Record<string, unknown>): TrainingLesson {
+  return {
+    id: String(row.id),
+    envId: String(row.env_id),
+    instructorUid: String(row.instructor_uid || ''),
+    orderIndex: Number(row.order_index) || 1,
+    moduleName: String(row.module_name || 'Módulo 1'),
+    title: String(row.title || ''),
+    lessonType: (row.lesson_type as LessonType) || 'theory',
+    content: String(row.content || ''),
+    codeLab: String(row.code_lab || ''),
+    resourceUrl: String(row.resource_url || ''),
+    imageUrl: String(row.image_url || ''),
+    challengePrompt: String(row.challenge_prompt || ''),
+    challengeAnswer: String(row.challenge_answer || ''),
+    xpReward: Number(row.xp_reward) || 25,
+    createdAt: toUnixSec(row.created_at as string),
+    updatedAt: toUnixSec(row.updated_at as string),
+  };
+}
+
+function mapTrainingEnrollmentRow(row: Record<string, unknown>): TrainingEnrollment {
+  const completedIds = Array.isArray(row.completed_lesson_ids)
+    ? row.completed_lesson_ids.map(String)
+    : [];
+  return {
+    envId: String(row.env_id),
+    uid: String(row.uid || ''),
+    completedLessonIds: completedIds,
+    completedCount: Number(row.completed_count) || completedIds.length,
+    progressPct: Number(row.progress_pct) || 0,
+    isCompleted: Boolean(row.is_completed),
+    enrolledAt: toUnixSec(row.enrolled_at as string),
+    updatedAt: toUnixSec(row.updated_at as string),
   };
 }
 
@@ -196,7 +264,7 @@ async function compressImageForUpload(file: File): Promise<File> {
   if (
     typeof document === 'undefined' ||
     file.type === 'image/gif' ||
-    file.size <= 1.5 * 1024 * 1024
+    file.size <= 120 * 1024
   ) {
     return file;
   }
@@ -207,7 +275,7 @@ async function compressImageForUpload(file: File): Promise<File> {
 
     img.onload = () => {
       URL.revokeObjectURL(objectUrl);
-      const maxDim = 1600;
+      const maxDim = 1280;
       const scale = Math.min(1, maxDim / Math.max(img.width || 1, img.height || 1));
       const width = Math.max(1, Math.round(img.width * scale));
       const height = Math.max(1, Math.round(img.height * scale));
@@ -220,17 +288,30 @@ async function compressImageForUpload(file: File): Promise<File> {
         return;
       }
       ctx.drawImage(img, 0, 0, width, height);
+
+      const finish = (blob: Blob | null, ext: string, mime: string) => {
+        if (!blob || (blob.size >= file.size && scale === 1)) {
+          resolve(file);
+          return;
+        }
+        const baseName = file.name.replace(/\.[^/.]+$/, '') || 'upload';
+        resolve(new File([blob], `${baseName}.${ext}`, { type: mime }));
+      };
+
       canvas.toBlob(
-        (blob) => {
-          if (!blob || blob.size >= file.size) {
-            resolve(file);
+        (webpBlob) => {
+          if (webpBlob) {
+            finish(webpBlob, 'webp', 'image/webp');
             return;
           }
-          const baseName = file.name.replace(/\.[^/.]+$/, '') || 'upload';
-          resolve(new File([blob], `${baseName}.jpg`, { type: 'image/jpeg' }));
+          canvas.toBlob(
+            (jpgBlob) => finish(jpgBlob, 'jpg', 'image/jpeg'),
+            'image/jpeg',
+            0.82
+          );
         },
-        'image/jpeg',
-        0.86
+        'image/webp',
+        0.82
       );
     };
 
@@ -244,267 +325,243 @@ async function compressImageForUpload(file: File): Promise<File> {
 }
 
 export async function uploadImageFile(file: File): Promise<string> {
-  const user = auth.currentUser;
-  if (!user) throw new Error('Faça login para enviar imagens.');
-  const token = await user.getIdToken();
-  const preparedFile = await compressImageForUpload(file);
-  const formData = new FormData();
-  formData.append('file', preparedFile);
+  const { uid } = await requireUidAndEmail();
+  const validTypes = ['image/png', 'image/jpeg', 'image/jpg', 'image/gif', 'image/webp'];
+  if (file.type && !validTypes.includes(file.type.toLowerCase())) {
+    throw new Error('Formato inválido. Utilize apenas PNG, JPG, GIF ou WEBP.');
+  }
+  if (file.size > 10 * 1024 * 1024) {
+    throw new Error('A imagem excede o limite máximo de 10 MB.');
+  }
 
-  const response = await fetch('/api/upload', {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${token}`,
-    },
-    body: formData,
+  const preparedFile = await compressImageForUpload(file);
+  const ext = preparedFile.name.split('.').pop()?.toLowerCase() || 'webp';
+  const objectPath = `${uid}/${crypto.randomUUID()}.${ext}`;
+
+  const { error } = await supabase.storage.from('solvex-media').upload(objectPath, preparedFile, {
+    cacheControl: '2592000',
+    upsert: false,
+    contentType: preparedFile.type || 'image/webp',
   });
 
-  const rawText = await response.text();
-  let payload: { url?: string; error?: string } = {};
-  if (rawText) {
-    try {
-      payload = JSON.parse(rawText) as { url?: string; error?: string };
-    } catch {
-      const lower = rawText.trim().toLowerCase();
-      if (lower.startsWith('<!doctype') || lower.startsWith('<html')) {
-        throw new Error(
-          `Falha ao enviar imagem: o servidor retornou HTML inesperado (status ${response.status}).`
-        );
-      }
-      throw new Error(
-        `Resposta inválida do servidor ao enviar imagem (status ${response.status}).`
-      );
-    }
+  if (error) {
+    mapSupabaseError('uploadImageFile', error);
   }
 
-  if (!response.ok || !payload.url) {
-    throw new Error(payload.error || 'Falha ao enviar imagem.');
+  const { data } = supabase.storage.from('solvex-media').getPublicUrl(objectPath);
+  if (!data?.publicUrl) {
+    throw new Error('Falha ao obter URL da imagem no Supabase Storage.');
   }
-  return payload.url;
+  return data.publicUrl;
 }
 
 export async function fetchSiteSettings(): Promise<SiteSettings> {
-  const path = 'siteSettings/main';
+  if (!supabaseUrl || !supabasePublishableKey) {
+    return { siteName: 'Solvex Cybersecurity', language: 'pt-BR', siteVersion: '1.0' };
+  }
   try {
-    const snap = await getDoc(doc(db, 'siteSettings', 'main'));
-    if (!snap.exists()) {
-      return {
-        siteName: 'Solvex Cybersecurity',
-        language: 'pt-BR',
-        siteVersion: '1.0',
-      };
+    const { data, error } = await supabase
+      .from('site_settings')
+      .select('site_name, language, site_version')
+      .eq('id', 'main')
+      .maybeSingle();
+
+    if (error || !data) {
+      return { siteName: 'Solvex Cybersecurity', language: 'pt-BR', siteVersion: '1.0' };
     }
-    const data = snap.data();
     return {
-      siteName: String(data.siteName || 'Solvex Cybersecurity'),
+      siteName: String(data.site_name || 'Solvex Cybersecurity'),
       language: 'pt-BR',
-      siteVersion: String(data.siteVersion || '1.0'),
+      siteVersion: String(data.site_version || '1.0'),
     };
-  } catch (error) {
-    handleFirestoreError(error, OperationType.GET, path);
+  } catch {
+    return { siteName: 'Solvex Cybersecurity', language: 'pt-BR', siteVersion: '1.0' };
   }
 }
 
-export async function fetchSiteAdminEmail(): Promise<string> {
-  const path = 'siteAdminConfig/main';
-  try {
-    const snap = await getDoc(doc(db, 'siteAdminConfig', 'main'));
-    if (!snap.exists()) return ADMIN_EMAIL;
-    return String(snap.data().ownerEmail || ADMIN_EMAIL);
-  } catch (error) {
-    handleFirestoreError(error, OperationType.GET, path);
-  }
-}
-
-export async function saveAdminSettings(siteName: string, ownerEmail: string): Promise<void> {
-  const cleanName = sanitizeStr(siteName, LIMITS.SITE_NAME_MAX);
-  const cleanEmail = sanitizeStr(ownerEmail, 180);
-  if (!cleanName || !cleanEmail) {
-    throw new Error('Informe o nome da rede e o e-mail do administrador.');
-  }
-
-  const batch = writeBatch(db);
-  batch.set(doc(db, 'siteSettings', 'main'), {
-    siteName: cleanName,
-    language: 'pt-BR',
-    siteVersion: '1.0',
-    updatedAt: serverTimestamp(),
+export async function checkUsernameAvailable(username: string): Promise<boolean> {
+  const clean = username.trim().toLowerCase();
+  if (!USERNAME_LOWER_PATTERN.test(clean)) return false;
+  const { data, error } = await supabase.rpc('check_username_available', {
+    p_username: clean,
   });
-  batch.set(doc(db, 'siteAdminConfig', 'main'), {
-    ownerEmail: cleanEmail,
-    updatedAt: serverTimestamp(),
-  });
-
-  try {
-    await batch.commit();
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, 'siteSettings/main');
+  if (error) {
+    mapSupabaseError('checkUsernameAvailable', error);
   }
+  return Boolean(data);
 }
 
-export async function checkIsAdmin(uid: string, email?: string | null, emailVerified?: boolean): Promise<boolean> {
-  if (emailVerified && email === ADMIN_EMAIL) {
-    return true;
-  }
-  const path = `admins/${uid}`;
-  try {
-    const snap = await getDoc(doc(db, 'admins', uid));
-    return snap.exists();
-  } catch (error) {
-    handleFirestoreError(error, OperationType.GET, path);
-  }
+export interface MeSessionResponse {
+  profile: UserProfile | null;
+  privateInfo: UserPrivateInfo | null;
+  isAdmin: boolean;
+  siteSettings: SiteSettings;
+  pendingRequestsCount: number;
+  groups: Group[];
+  groupInvites: GroupInviteItem[];
+  notifications: NotificationItem[];
+  conversations: Conversation[];
 }
 
-export async function fetchUserProfile(uid: string): Promise<UserProfile | null> {
-  const path = `users/${uid}`;
-  try {
-    const snap = await getDoc(doc(db, 'users', uid));
-    if (!snap.exists()) return null;
-    return mapUserProfile(snap.data(), snap.id);
-  } catch (error) {
-    handleFirestoreError(error, OperationType.GET, path);
+export async function fetchMeSession(): Promise<MeSessionResponse> {
+  const { data: sessionData } = await supabase.auth.getSession();
+  const user = sessionData.session?.user;
+  if (!user) {
+    throw new Error('Faça login para continuar.');
   }
+
+  const uid = user.id;
+  const email = user.email || '';
+  const emailVerified = Boolean(user.email_confirmed_at || user.confirmed_at);
+  const settings = await fetchSiteSettings();
+
+  const { data: initialRow, error: userErr } = await supabase
+    .from('users')
+    .select('*')
+    .eq('uid', uid)
+    .maybeSingle();
+
+  if (userErr) {
+    mapSupabaseError('fetchMeSession.user', userErr);
+  }
+
+  let row = initialRow as UserRow | null;
+
+  if (!row && user.user_metadata) {
+    const meta = user.user_metadata as Record<string, unknown>;
+    const metaUsername = typeof meta.username === 'string' ? meta.username.trim() : '';
+    const metaFirstName = typeof meta.first_name === 'string' ? meta.first_name.trim() : '';
+    const metaLastName = typeof meta.last_name === 'string' ? meta.last_name.trim() : '';
+
+    if (metaUsername && metaFirstName && metaLastName) {
+      try {
+        await createInitialProfile({
+          username: metaUsername,
+          firstName: metaFirstName,
+          lastName: metaLastName,
+          specialty:
+            typeof meta.specialty === 'string' && meta.specialty.trim()
+              ? meta.specialty.trim()
+              : 'Pesquisador de Segurança',
+          gender: meta.gender === 'male' || meta.gender === 'female' ? meta.gender : 'other',
+          birthdate: typeof meta.birthdate === 'string' ? meta.birthdate : '',
+          bio: typeof meta.bio === 'string' ? meta.bio : '',
+          avatarUrl: typeof meta.avatar_url === 'string' ? meta.avatar_url : undefined,
+        });
+        const { data: createdRow } = await supabase
+          .from('users')
+          .select('*')
+          .eq('uid', uid)
+          .maybeSingle();
+        row = (createdRow as UserRow | null) || null;
+      } catch {
+        // Fall through to onboarding if username collides or invalid
+      }
+    }
+  }
+
+  const isAdmin = Boolean((emailVerified && email === ADMIN_EMAIL) || row?.is_admin);
+
+  if (!row) {
+    return {
+      profile: null,
+      privateInfo: null,
+      isAdmin,
+      siteSettings: settings,
+      pendingRequestsCount: 0,
+      groups: [],
+      groupInvites: [],
+      notifications: [],
+      conversations: [],
+    };
+  }
+
+  const [reqsRes, membershipsRes, invitesRes, notifsRes, convsRes] = await Promise.all([
+    supabase
+      .from('friend_requests')
+      .select('id')
+      .eq('to_uid', uid)
+      .eq('status', 'pending'),
+    supabase.from('group_members').select('group_id').eq('uid', uid),
+    supabase.from('group_invites').select('*').eq('invited_uid', uid),
+    supabase
+      .from('notifications')
+      .select('*')
+      .eq('owner_uid', uid)
+      .order('created_at', { ascending: false })
+      .limit(40),
+    supabase
+      .from('conversations')
+      .select('*')
+      .or(`participant_a.eq.${uid},participant_b.eq.${uid}`)
+      .order('updated_at', { ascending: false })
+      .limit(40),
+  ]);
+
+  const memberGroupIds = (membershipsRes.data || []).map((m) => Number(m.group_id));
+  let myGroups: Group[] = [];
+  if (memberGroupIds.length > 0) {
+    const { data: grpRows } = await supabase
+      .from('groups')
+      .select('*')
+      .in('id', memberGroupIds)
+      .order('updated_at', { ascending: false });
+    myGroups = (grpRows || []).map((g) => mapGroupRow(g, true));
+  }
+
+  const inviteRows = invitesRes.data || [];
+  let inviteGroupsMap = new Map<number, string>();
+  if (inviteRows.length > 0) {
+    const invGroupIds = Array.from(new Set(inviteRows.map((i) => Number(i.group_id))));
+    const { data: invGrpRows } = await supabase
+      .from('groups')
+      .select('id, title')
+      .in('id', invGroupIds);
+    inviteGroupsMap = new Map((invGrpRows || []).map((g) => [Number(g.id), String(g.title)]));
+  }
+
+  const groupInvites: GroupInviteItem[] = inviteRows.map((inv) => ({
+    groupId: String(inv.group_id),
+    groupTitle: inviteGroupsMap.get(Number(inv.group_id)) || 'Grupo Solvex',
+    invitedUid: String(inv.invited_uid),
+    invitedByUid: String(inv.invited_by_uid),
+    createdAt: toUnixSec(inv.created_at),
+  }));
+
+  return {
+    profile: mapUserRow(row),
+    privateInfo: {
+      uid: row.uid,
+      email: row.email,
+      birthdate: row.birthdate,
+      createdAt: toUnixSec(row.created_at),
+      updatedAt: toUnixSec(row.updated_at),
+    },
+    isAdmin,
+    siteSettings: settings,
+    pendingRequestsCount: (reqsRes.data || []).length,
+    groups: myGroups,
+    groupInvites,
+    notifications: (notifsRes.data || []).map(mapNotificationRow),
+    conversations: (convsRes.data || []).map(mapConversationRow),
+  };
 }
 
-export async function touchUserPresence(uid: string): Promise<void> {
-  if (!uid) return;
+export async function touchUserPresence(): Promise<void> {
   try {
-    await updateDoc(doc(db, 'users', uid), {
-      lastActivity: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
+    const { data } = await supabase.auth.getSession();
+    const uid = data.session?.user?.id;
+    if (!uid) return;
+    await supabase
+      .from('users')
+      .update({ last_activity: new Date().toISOString() })
+      .eq('uid', uid);
   } catch {
     // Non-blocking heartbeat
   }
 }
 
-export async function awardXpEvent(params: {
-  uid: string;
-  action: XpAction;
-  points: number;
-  label: string;
-  refId: string;
-}): Promise<boolean> {
-  const cleanRef = params.refId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 180);
-  const eventId = `${params.action}_${cleanRef}`.slice(0, 240);
-  const eventRef = doc(db, 'users', params.uid, 'xpEvents', eventId);
-  const userRef = doc(db, 'users', params.uid);
-
-  try {
-    const [existingEvent, userSnap] = await Promise.all([getDoc(eventRef), getDoc(userRef)]);
-    if (existingEvent.exists() || !userSnap.exists()) return false;
-
-    const currentXp = Math.max(0, Number(userSnap.data()?.xp || 0));
-    const points = Math.max(1, Math.min(100, Math.floor(params.points)));
-    const batch = writeBatch(db);
-    batch.set(eventRef, {
-      uid: params.uid,
-      action: params.action,
-      points,
-      label: sanitizeStr(params.label, 140),
-      refId: cleanRef,
-      createdAt: serverTimestamp(),
-    });
-    batch.update(userRef, {
-      xp: currentXp + points,
-      lastActivity: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-    await batch.commit();
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-export async function fetchUserXpEvents(uid: string): Promise<XpEvent[]> {
-  const path = `users/${uid}/xpEvents`;
-  try {
-    const q = query(collection(db, 'users', uid, 'xpEvents'), where('uid', '==', uid), limit(30));
-    const snap = await getDocs(q);
-    return snap.docs
-      .map((d) => ({
-        id: d.id,
-        uid: String(d.data().uid || uid),
-        action: d.data().action as XpAction,
-        points: Number(d.data().points || 0),
-        label: String(d.data().label || ''),
-        refId: String(d.data().refId || ''),
-        createdAt: toUnixSec(d.data().createdAt),
-      }))
-      .sort((a, b) => b.createdAt - a.createdAt);
-  } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, path);
-  }
-}
-
-export async function adminGrantXp(targetUid: string, points: number, reason: string): Promise<void> {
-  const cleanPoints = Math.max(1, Math.min(500, Math.floor(points)));
-  const cleanReason = sanitizeStr(reason || 'Condecoração administrativa', 140);
-  const eventId = `admin_award_${Date.now()}`;
-  const userRef = doc(db, 'users', targetUid);
-  const eventRef = doc(db, 'users', targetUid, 'xpEvents', eventId);
-
-  try {
-    const userSnap = await getDoc(userRef);
-    if (!userSnap.exists()) throw new Error('Usuário não encontrado.');
-    const currentXp = Math.max(0, Number(userSnap.data()?.xp || 0));
-
-    const batch = writeBatch(db);
-    batch.set(eventRef, {
-      uid: targetUid,
-      action: 'admin_award',
-      points: cleanPoints,
-      label: cleanReason,
-      refId: eventId,
-      createdAt: serverTimestamp(),
-    });
-    batch.update(userRef, {
-      xp: currentXp + cleanPoints,
-      updatedAt: serverTimestamp(),
-    });
-    await batch.commit();
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `users/${targetUid}`);
-  }
-}
-
-export async function fetchUserPrivateInfo(uid: string): Promise<UserPrivateInfo | null> {
-  const path = `users/${uid}/private/info`;
-  try {
-    const snap = await getDoc(doc(db, 'users', uid, 'private', 'info'));
-    if (!snap.exists()) return null;
-    const d = snap.data();
-    return {
-      uid: String(d.uid || uid),
-      email: String(d.email || ''),
-      birthdate: String(d.birthdate || ''),
-      createdAt: toUnixSec(d.createdAt),
-      updatedAt: toUnixSec(d.updatedAt),
-    };
-  } catch (error) {
-    handleFirestoreError(error, OperationType.GET, path);
-  }
-}
-
-export async function fetchUserByUsername(username: string): Promise<UserProfile | null> {
-  const lower = username.trim().toLowerCase();
-  if (!USERNAME_LOWER_PATTERN.test(lower)) return null;
-  const path = `usernames/${lower}`;
-  try {
-    const claimSnap = await getDoc(doc(db, 'usernames', lower));
-    if (!claimSnap.exists()) return null;
-    const uid = String(claimSnap.data().uid || '');
-    if (!uid) return null;
-    return fetchUserProfile(uid);
-  } catch (error) {
-    handleFirestoreError(error, OperationType.GET, path);
-  }
-}
-
 export async function createInitialProfile(params: {
-  uid: string;
-  email: string;
   username: string;
   firstName: string;
   lastName: string;
@@ -514,9 +571,9 @@ export async function createInitialProfile(params: {
   bio: string;
   avatarUrl?: string;
 }): Promise<UserProfile> {
+  const { uid, email } = await requireUidAndEmail();
   const username = params.username.trim();
   const usernameLower = username.toLowerCase();
-
   if (!USERNAME_PATTERN.test(username) || !USERNAME_LOWER_PATTERN.test(usernameLower)) {
     throw new Error('O usuário deve ter entre 3 e 32 caracteres (letras, números, _ ou -).');
   }
@@ -527,303 +584,446 @@ export async function createInitialProfile(params: {
     throw new Error('Nome e sobrenome são obrigatórios.');
   }
 
-  const claimRef = doc(db, 'usernames', usernameLower);
-  try {
-    const existingClaim = await getDoc(claimRef);
-    if (existingClaim.exists() && existingClaim.data().uid !== params.uid) {
-      throw new Error('Este nome de usuário (@handle) já está em uso.');
-    }
-  } catch (error) {
-    if (error instanceof Error && error.message.includes('já está em uso')) throw error;
-    handleFirestoreError(error, OperationType.GET, `usernames/${usernameLower}`);
+  const { data: taken } = await supabase
+    .from('users')
+    .select('uid')
+    .eq('username_lower', usernameLower)
+    .maybeSingle();
+
+  if (taken && taken.uid !== uid) {
+    throw new Error('Este nome de usuário (@handle) já está em uso.');
   }
 
+  const nowIso = new Date().toISOString();
   const avatar =
     params.avatarUrl && params.avatarUrl.length <= LIMITS.URL_MAX
       ? params.avatarUrl
       : DEFAULT_AVATAR;
 
-  const profilePayload = {
-    uid: params.uid,
-    username,
-    usernameLower,
-    firstName,
-    lastName,
-    fullname: sanitizeStr(`${firstName} ${lastName}`, LIMITS.FULLNAME_MAX),
-    specialty: sanitizeStr(params.specialty || 'Pesquisador de Segurança', LIMITS.SPECIALTY_MAX),
-    gender: params.gender,
-    bio: sanitizeStr(params.bio || '', LIMITS.BIO_MAX),
-    avatarUrl: avatar,
-    coverUrl: DEFAULT_COVER,
-    visibility: 'public',
-    xp: 0,
-    lastActivity: serverTimestamp(),
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
-  };
+  const { data, error } = await supabase
+    .from('users')
+    .upsert(
+      {
+        uid,
+        email: sanitizeStr(email, 180),
+        birthdate: sanitizeStr(params.birthdate, 20),
+        username,
+        username_lower: usernameLower,
+        first_name: firstName,
+        last_name: lastName,
+        fullname: sanitizeStr(`${firstName} ${lastName}`, LIMITS.FULLNAME_MAX),
+        specialty: sanitizeStr(params.specialty || 'Pesquisador de Segurança', LIMITS.SPECIALTY_MAX),
+        gender: params.gender === 'male' || params.gender === 'female' ? params.gender : 'other',
+        bio: sanitizeStr(params.bio, LIMITS.BIO_MAX),
+        avatar_url: avatar,
+        cover_url: DEFAULT_COVER,
+        visibility: 'public',
+        auth_provider: 'supabase',
+        last_activity: nowIso,
+        updated_at: nowIso,
+      },
+      { onConflict: 'uid' }
+    )
+    .select('*')
+    .single();
 
-  const batch = writeBatch(db);
-  batch.set(claimRef, {
-    uid: params.uid,
-    usernameLower,
-    createdAt: serverTimestamp(),
-  });
-  batch.set(doc(db, 'users', params.uid), profilePayload);
-  batch.set(doc(db, 'users', params.uid, 'private', 'info'), {
-    uid: params.uid,
-    email: sanitizeStr(params.email, 180),
-    birthdate: sanitizeStr(params.birthdate || '', 20),
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
-  });
-
-  try {
-    await batch.commit();
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `users/${params.uid}`);
+  if (error) {
+    mapSupabaseError('createInitialProfile', error);
   }
-
-  const created = await fetchUserProfile(params.uid);
-  if (!created) throw new Error('Perfil criado, mas não pôde ser carregado.');
-  return created;
+  return mapUserRow(data as UserRow);
 }
 
-export async function updateProfileInfo(
-  uid: string,
-  params: {
-    firstName: string;
-    lastName: string;
-    specialty: string;
-    gender: Gender;
-    bio: string;
-    birthdate: string;
-    email: string;
-  }
-): Promise<void> {
+export async function updateProfileInfo(params: {
+  firstName: string;
+  lastName: string;
+  specialty: string;
+  gender: Gender;
+  bio: string;
+  birthdate: string;
+}): Promise<UserProfile> {
+  const { uid } = await requireUidAndEmail();
   const firstName = sanitizeStr(params.firstName, LIMITS.FIRST_NAME_MAX);
   const lastName = sanitizeStr(params.lastName, LIMITS.LAST_NAME_MAX);
   if (!firstName || !lastName) {
     throw new Error('Nome e sobrenome são obrigatórios.');
   }
 
-  const batch = writeBatch(db);
-  batch.update(doc(db, 'users', uid), {
-    firstName,
-    lastName,
-    fullname: sanitizeStr(`${firstName} ${lastName}`, LIMITS.FULLNAME_MAX),
-    specialty: sanitizeStr(params.specialty, LIMITS.SPECIALTY_MAX),
-    gender: params.gender,
-    bio: sanitizeStr(params.bio, LIMITS.BIO_MAX),
-    lastActivity: serverTimestamp(),
-    updatedAt: serverTimestamp(),
-  });
-  batch.update(doc(db, 'users', uid, 'private', 'info'), {
-    email: sanitizeStr(params.email, 180),
-    birthdate: sanitizeStr(params.birthdate, 20),
-    updatedAt: serverTimestamp(),
-  });
+  const nowIso = new Date().toISOString();
+  const { data, error } = await supabase
+    .from('users')
+    .update({
+      first_name: firstName,
+      last_name: lastName,
+      fullname: sanitizeStr(`${firstName} ${lastName}`, LIMITS.FULLNAME_MAX),
+      specialty: sanitizeStr(params.specialty, LIMITS.SPECIALTY_MAX),
+      gender: params.gender === 'male' || params.gender === 'female' ? params.gender : 'other',
+      bio: sanitizeStr(params.bio, LIMITS.BIO_MAX),
+      birthdate: sanitizeStr(params.birthdate, 20),
+      last_activity: nowIso,
+      updated_at: nowIso,
+    })
+    .eq('uid', uid)
+    .select('*')
+    .single();
 
-  try {
-    await batch.commit();
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, `users/${uid}`);
-  }
+  if (error) mapSupabaseError('updateProfileInfo', error);
+  return mapUserRow(data as UserRow);
 }
 
 export async function updateProfileImage(
-  uid: string,
   field: 'avatarUrl' | 'coverUrl',
   url: string
 ): Promise<void> {
+  const { uid } = await requireUidAndEmail();
   const cleanUrl = sanitizeStr(url, LIMITS.URL_MAX);
-  try {
-    await updateDoc(doc(db, 'users', uid), {
-      [field]: cleanUrl,
-      lastActivity: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, `users/${uid}`);
-  }
+  if (!cleanUrl) throw new Error('URL de imagem inválida.');
+
+  const nowIso = new Date().toISOString();
+  const patch =
+    field === 'avatarUrl'
+      ? { avatar_url: cleanUrl, last_activity: nowIso, updated_at: nowIso }
+      : { cover_url: cleanUrl, last_activity: nowIso, updated_at: nowIso };
+
+  const { error } = await supabase.from('users').update(patch).eq('uid', uid);
+  if (error) mapSupabaseError('updateProfileImage', error);
+}
+
+export async function fetchUserProfile(uid: string): Promise<UserProfile | null> {
+  const { data, error } = await supabase.from('users').select('*').eq('uid', uid).maybeSingle();
+  if (error) mapSupabaseError('fetchUserProfile', error);
+  return data ? mapUserRow(data as UserRow) : null;
+}
+
+export async function fetchUserByUsername(username: string): Promise<UserProfile | null> {
+  const lower = username.trim().toLowerCase();
+  if (!USERNAME_LOWER_PATTERN.test(lower)) return null;
+  const { data, error } = await supabase
+    .from('users')
+    .select('*')
+    .eq('username_lower', lower)
+    .maybeSingle();
+  if (error) mapSupabaseError('fetchUserByUsername', error);
+  return data ? mapUserRow(data as UserRow) : null;
 }
 
 export async function listPublicUsers(maxCount = 50): Promise<UserProfile[]> {
-  const path = 'users';
-  try {
-    const q = query(
-      collection(db, 'users'),
-      where('visibility', '==', 'public'),
-      limit(maxCount)
-    );
-    const snap = await getDocs(q);
-    return snap.docs.map((d) => mapUserProfile(d.data(), d.id));
-  } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, path);
-  }
+  const capped = Math.max(1, Math.min(200, maxCount));
+  const { data, error } = await supabase
+    .from('users')
+    .select('*')
+    .eq('visibility', 'public')
+    .order('last_activity', { ascending: false })
+    .limit(capped);
+  if (error) mapSupabaseError('listPublicUsers', error);
+  return (data || []).map((row) => mapUserRow(row as UserRow));
 }
 
 export async function fetchUsersMap(uids: string[]): Promise<Map<string, UserProfile>> {
   const unique = Array.from(new Set(uids.filter(Boolean)));
-  const map = new Map<string, UserProfile>();
-  await Promise.all(
-    unique.map(async (uid) => {
-      const profile = await fetchUserProfile(uid);
-      if (profile) map.set(uid, profile);
-    })
-  );
-  return map;
+  if (unique.length === 0) return new Map();
+  const { data, error } = await supabase.from('users').select('*').in('uid', unique);
+  if (error) mapSupabaseError('fetchUsersMap', error);
+  return new Map((data || []).map((row) => [row.uid, mapUserRow(row as UserRow)]));
 }
 
+export async function fetchUserXpEvents(uid: string): Promise<XpEvent[]> {
+  const { data, error } = await supabase
+    .from('xp_events')
+    .select('*')
+    .eq('uid', uid)
+    .order('created_at', { ascending: false })
+    .limit(40);
+  if (error) mapSupabaseError('fetchUserXpEvents', error);
+  return (data || []).map((row) => ({
+    id: String(row.id),
+    uid: String(row.uid),
+    action: row.action as XpAction,
+    points: Number(row.points) || 0,
+    label: String(row.label || ''),
+    refId: String(row.ref_id || ''),
+    createdAt: toUnixSec(row.created_at),
+  }));
+}
+
+// Friends
 export async function fetchFriendsUids(uid: string): Promise<string[]> {
-  const path = `users/${uid}/friends`;
-  try {
-    const q = query(collection(db, 'users', uid, 'friends'), where('visibility', '==', 'public'), limit(100));
-    const snap = await getDocs(q);
-    return snap.docs.map((d) => String(d.data().uid || d.id));
-  } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, path);
-  }
+  const { data, error } = await supabase
+    .from('friends')
+    .select('friend_uid')
+    .eq('user_uid', uid);
+  if (error) mapSupabaseError('fetchFriendsUids', error);
+  return (data || []).map((row) => String(row.friend_uid));
 }
 
-export async function fetchIncomingFriendRequests(uid: string): Promise<FriendRequestDoc[]> {
-  const path = 'friendRequests';
-  try {
-    const q = query(
-      collection(db, 'friendRequests'),
-      where('toUid', '==', uid),
-      limit(50)
-    );
-    const snap = await getDocs(q);
-    return snap.docs
-      .map((d) => ({
-        id: d.id,
-        fromUid: String(d.data().fromUid),
-        toUid: String(d.data().toUid),
-        status: d.data().status as 'pending' | 'accepted' | 'rejected',
-        createdAt: toUnixSec(d.data().createdAt),
-        updatedAt: toUnixSec(d.data().updatedAt),
-      }))
-      .filter((r) => r.status === 'pending');
-  } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, path);
-  }
+export async function fetchFriendRequests(): Promise<{
+  incoming: FriendRequestDoc[];
+  outgoing: FriendRequestDoc[];
+}> {
+  const { uid } = await requireUidAndEmail();
+  const { data, error } = await supabase
+    .from('friend_requests')
+    .select('*')
+    .eq('status', 'pending')
+    .or(`to_uid.eq.${uid},from_uid.eq.${uid}`);
+  if (error) mapSupabaseError('fetchFriendRequests', error);
+
+  const mapped: FriendRequestDoc[] = (data || []).map((r) => ({
+    id: String(r.id),
+    fromUid: String(r.from_uid),
+    toUid: String(r.to_uid),
+    status: r.status as FriendRequestDoc['status'],
+    createdAt: toUnixSec(r.created_at),
+    updatedAt: toUnixSec(r.updated_at),
+  }));
+
+  return {
+    incoming: mapped.filter((r) => r.toUid === uid),
+    outgoing: mapped.filter((r) => r.fromUid === uid),
+  };
 }
 
-export async function fetchOutgoingFriendRequests(uid: string): Promise<FriendRequestDoc[]> {
-  const path = 'friendRequests';
-  try {
-    const q = query(
-      collection(db, 'friendRequests'),
-      where('fromUid', '==', uid),
-      limit(50)
-    );
-    const snap = await getDocs(q);
-    return snap.docs
-      .map((d) => ({
-        id: d.id,
-        fromUid: String(d.data().fromUid),
-        toUid: String(d.data().toUid),
-        status: d.data().status as 'pending' | 'accepted' | 'rejected',
-        createdAt: toUnixSec(d.data().createdAt),
-        updatedAt: toUnixSec(d.data().updatedAt),
-      }))
-      .filter((r) => r.status === 'pending');
-  } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, path);
+export async function sendFriendRequest(toUid: string): Promise<void> {
+  const { uid } = await requireUidAndEmail();
+  if (!toUid || toUid === uid) throw new Error('Usuário inválido.');
+
+  const { data: existingFriend } = await supabase
+    .from('friends')
+    .select('id')
+    .eq('user_uid', uid)
+    .eq('friend_uid', toUid)
+    .maybeSingle();
+  if (existingFriend) throw new Error('Vocês já estão conectados.');
+
+  const { data: existingReq } = await supabase
+    .from('friend_requests')
+    .select('id, status')
+    .eq('from_uid', uid)
+    .eq('to_uid', toUid)
+    .maybeSingle();
+
+  if (existingReq?.status === 'pending') {
+    throw new Error('Solicitação já enviada.');
   }
-}
 
-export async function sendFriendRequest(actor: UserProfile, toUid: string): Promise<void> {
-  if (actor.uid === toUid) return;
-  const reqId = `${actor.uid}_${toUid}`;
-  const path = `friendRequests/${reqId}`;
-  try {
-    const existing = await getDoc(doc(db, 'friendRequests', reqId));
-    if (existing.exists() && existing.data().status === 'pending') return;
-
-    const batch = writeBatch(db);
-    batch.set(doc(db, 'friendRequests', reqId), {
-      fromUid: actor.uid,
-      toUid,
+  const nowIso = new Date().toISOString();
+  if (existingReq) {
+    const { error } = await supabase
+      .from('friend_requests')
+      .update({ status: 'pending', updated_at: nowIso })
+      .eq('id', existingReq.id);
+    if (error) mapSupabaseError('sendFriendRequest.update', error);
+  } else {
+    const { error } = await supabase.from('friend_requests').insert({
+      from_uid: uid,
+      to_uid: toUid,
       status: 'pending',
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
     });
-    const notifRef = doc(collection(db, 'users', toUid, 'notifications'));
-    batch.set(notifRef, {
-      ownerUid: toUid,
-      actorUid: actor.uid,
-      type: 'friend:request',
-      subjectId: actor.uid,
-      text: `${actor.fullname} enviou uma solicitação de conexão.`,
-      url: `/u/${actor.username}`,
-      viewed: false,
-      createdAt: serverTimestamp(),
-    });
-    await batch.commit();
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
+    if (error) mapSupabaseError('sendFriendRequest.insert', error);
   }
+
+  const me = await fetchUserProfile(uid);
+  await supabase.from('notifications').insert({
+    owner_uid: toUid,
+    actor_uid: uid,
+    type: 'friend:request',
+    subject_id: uid,
+    text: `${me?.fullname || 'Um pesquisador'} enviou uma solicitação de conexão.`,
+    url: '/friends',
+  });
 }
 
-export async function acceptFriendRequest(fromUid: string, acceptor: UserProfile): Promise<void> {
-  const reqId = `${fromUid}_${acceptor.uid}`;
-  const path = `friendRequests/${reqId}`;
-  try {
-    const batch = writeBatch(db);
-    batch.update(doc(db, 'friendRequests', reqId), {
-      status: 'accepted',
-      updatedAt: serverTimestamp(),
-    });
-    batch.set(doc(db, 'users', acceptor.uid, 'friends', fromUid), {
-      uid: fromUid,
-      visibility: 'public',
-      createdAt: serverTimestamp(),
-    });
-    batch.set(doc(db, 'users', fromUid, 'friends', acceptor.uid), {
-      uid: acceptor.uid,
-      visibility: 'public',
-      createdAt: serverTimestamp(),
-    });
-    const notifRef = doc(collection(db, 'users', fromUid, 'notifications'));
-    batch.set(notifRef, {
-      ownerUid: fromUid,
-      actorUid: acceptor.uid,
-      type: 'friend:accept',
-      subjectId: acceptor.uid,
-      text: `${acceptor.fullname} aceitou sua solicitação de conexão.`,
-      url: `/u/${acceptor.username}`,
-      viewed: false,
-      createdAt: serverTimestamp(),
-    });
-    await batch.commit();
-    await awardXpEvent({
-      uid: acceptor.uid,
-      action: 'friend',
-      points: 10,
-      label: 'Nova conexão aceita na rede',
-      refId: fromUid,
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
-  }
+export async function acceptFriendRequest(fromUid: string): Promise<void> {
+  const { error } = await supabase.rpc('accept_friend_request_rpc', { p_from_uid: fromUid });
+  if (error) mapSupabaseError('acceptFriendRequest', error);
 }
 
-export async function removeConnection(uidA: string, uidB: string): Promise<void> {
-  try {
-    const batch = writeBatch(db);
-    batch.delete(doc(db, 'users', uidA, 'friends', uidB));
-    batch.delete(doc(db, 'users', uidB, 'friends', uidA));
-    batch.delete(doc(db, 'friendRequests', `${uidA}_${uidB}`));
-    batch.delete(doc(db, 'friendRequests', `${uidB}_${uidA}`));
-    await batch.commit();
-  } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, `users/${uidA}/friends/${uidB}`);
+export async function removeConnection(partnerUid: string): Promise<void> {
+  const { error } = await supabase.rpc('remove_connection_rpc', { p_partner_uid: partnerUid });
+  if (error) mapSupabaseError('removeConnection', error);
+}
+
+// Posts enrichment helper
+async function enrichPostRows(
+  postRows: Record<string, unknown>[],
+  viewerUid: string
+): Promise<EnrichedPost[]> {
+  if (postRows.length === 0) return [];
+
+  const postIds = postRows.map((p) => Number(p.id));
+  const [commentsRes, reactionsRes] = await Promise.all([
+    supabase
+      .from('post_comments')
+      .select('*')
+      .in('post_id', postIds)
+      .order('created_at', { ascending: true }),
+    supabase.from('post_reactions').select('*').in('post_id', postIds),
+  ]);
+
+  const commentRows = commentsRes.data || [];
+  const reactionRows = reactionsRes.data || [];
+  const commentIds = commentRows.map((c) => Number(c.id)).filter((n) => Number.isInteger(n) && n > 0);
+  let commentReactionRows: Record<string, unknown>[] = [];
+  if (commentIds.length > 0) {
+    const crRes = await supabase
+      .from('comment_reactions')
+      .select('*')
+      .in('comment_id', commentIds);
+    if (!crRes.error) {
+      commentReactionRows = (crRes.data || []) as Record<string, unknown>[];
+    }
   }
+
+  const neededUids = new Set<string>();
+  const neededGroupIds = new Set<number>();
+
+  for (const p of postRows) {
+    neededUids.add(String(p.author_uid));
+    if (p.wall_type === 'user') {
+      neededUids.add(String(p.owner_uid));
+    } else if (p.wall_type === 'group' && /^\d+$/.test(String(p.owner_uid))) {
+      neededGroupIds.add(Number(p.owner_uid));
+    }
+    if (Array.isArray(p.tagged_uids)) {
+      for (const tu of p.tagged_uids) neededUids.add(String(tu));
+    }
+  }
+  for (const c of commentRows) {
+    neededUids.add(String(c.author_uid));
+  }
+
+  const [usersMap, groupsMap] = await Promise.all([
+    fetchUsersMap(Array.from(neededUids)),
+    neededGroupIds.size > 0
+      ? supabase
+          .from('groups')
+          .select('*')
+          .in('id', Array.from(neededGroupIds))
+          .then(({ data }) => new Map((data || []).map((g) => [String(g.id), mapGroupRow(g)])))
+      : Promise.resolve(new Map<string, Group>()),
+  ]);
+
+  return postRows.map((p) => {
+    const pid = String(p.id);
+    const taggedIds = Array.isArray(p.tagged_uids) ? p.tagged_uids.map(String) : [];
+
+    const postComments: EnrichedComment[] = commentRows
+      .filter((c) => Number(c.post_id) === Number(p.id))
+      .map((c) => {
+        const cid = String(c.id);
+        const cReacts = commentReactionRows.filter((r) => Number(r.comment_id) === Number(c.id));
+        const cCounts: Partial<Record<ReactionType, number>> = {};
+        let cViewerReaction: ReactionType | null = null;
+        for (const r of cReacts) {
+          const sub = (r.subtype as ReactionType) || 'like';
+          cCounts[sub] = (cCounts[sub] || 0) + 1;
+          if (String(r.user_id) === viewerUid) {
+            cViewerReaction = sub;
+          }
+        }
+        return {
+          id: cid,
+          postId: pid,
+          parentCommentId: c.parent_comment_id ? String(c.parent_comment_id) : null,
+          authorUid: String(c.author_uid),
+          text: String(c.text),
+          createdAt: toUnixSec(c.created_at),
+          author: usersMap.get(String(c.author_uid)) || fallbackProfile(String(c.author_uid)),
+          reactionCounts: cCounts,
+          viewerReaction: cViewerReaction,
+          totalReactions: cReacts.length,
+        };
+      });
+
+    const postReactions = reactionRows.filter((r) => Number(r.post_id) === Number(p.id));
+    const reactionCounts: Partial<Record<ReactionType, number>> = {};
+    let viewerReaction: ReactionType | null = null;
+    for (const r of postReactions) {
+      const sub = r.subtype as ReactionType;
+      reactionCounts[sub] = (reactionCounts[sub] || 0) + 1;
+      if (String(r.user_id) === viewerUid) {
+        viewerReaction = sub;
+      }
+    }
+
+    const wallPost: WallPost = {
+      id: pid,
+      authorUid: String(p.author_uid),
+      ownerUid: String(p.owner_uid),
+      wallType: p.wall_type === 'group' ? 'group' : 'user',
+      category: (p.category as PostCategory) || 'Geral',
+      text: String(p.text || ''),
+      codeSnippet: String(p.code_snippet || ''),
+      location: String(p.location || ''),
+      imageUrl: String(p.image_url || ''),
+      taggedUids: taggedIds,
+      access: Number(p.access) === 3 ? 3 : 2,
+      likesCount: Number(p.likes_count) || 0,
+      commentsCount: Number(p.comments_count) || 0,
+      createdAt: toUnixSec(p.created_at as string),
+      updatedAt: toUnixSec(p.updated_at as string),
+    };
+
+    return {
+      post: wallPost,
+      author: usersMap.get(wallPost.authorUid) || fallbackProfile(wallPost.authorUid),
+      targetOwner:
+        wallPost.wallType === 'user' && wallPost.ownerUid !== wallPost.authorUid
+          ? usersMap.get(wallPost.ownerUid) || null
+          : null,
+      targetGroup:
+        wallPost.wallType === 'group' ? groupsMap.get(wallPost.ownerUid) || null : null,
+      taggedFriends: taggedIds
+        .map((tu) => usersMap.get(tu))
+        .filter((u): u is UserProfile => Boolean(u)),
+      comments: postComments,
+      reactionCounts,
+      viewerReaction,
+    };
+  });
+}
+
+export async function listFeedPosts(categoryFilter?: string): Promise<EnrichedPost[]> {
+  const { uid } = await requireUidAndEmail();
+  let query = supabase
+    .from('posts')
+    .select('*')
+    .order('created_at', { ascending: false })
+    .limit(60);
+
+  if (categoryFilter && categoryFilter !== 'Todas') {
+    query = query.eq('category', categoryFilter);
+  }
+
+  const { data, error } = await query;
+  if (error) mapSupabaseError('listFeedPosts', error);
+  return enrichPostRows((data || []) as Record<string, unknown>[], uid);
+}
+
+export async function listProfilePosts(profileUid: string): Promise<EnrichedPost[]> {
+  const { uid } = await requireUidAndEmail();
+  const { data, error } = await supabase
+    .from('posts')
+    .select('*')
+    .eq('wall_type', 'user')
+    .or(`owner_uid.eq.${profileUid},author_uid.eq.${profileUid}`)
+    .order('created_at', { ascending: false })
+    .limit(50);
+  if (error) mapSupabaseError('listProfilePosts', error);
+  return enrichPostRows((data || []) as Record<string, unknown>[], uid);
+}
+
+export async function fetchPostById(postId: string): Promise<EnrichedPost | null> {
+  const { uid } = await requireUidAndEmail();
+  const idNum = Number(postId);
+  if (!Number.isInteger(idNum) || idNum <= 0) return null;
+  const { data, error } = await supabase.from('posts').select('*').eq('id', idNum).maybeSingle();
+  if (error) mapSupabaseError('fetchPostById', error);
+  if (!data) return null;
+  const [enriched] = await enrichPostRows([data as Record<string, unknown>], uid);
+  return enriched || null;
 }
 
 export async function createWallPost(params: {
-  author: UserProfile;
   ownerUid: string;
   wallType: 'user' | 'group';
   category: PostCategory;
@@ -834,931 +1034,703 @@ export async function createWallPost(params: {
   taggedUids?: string[];
   access: PrivacyLevel;
 }): Promise<string> {
-  const text = sanitizeStr(params.text, LIMITS.POST_TEXT_MAX);
+  const { uid } = await requireUidAndEmail();
+  const text = sanitizeStr(params.text || '', LIMITS.POST_TEXT_MAX);
   const codeSnippet = sanitizeStr(params.codeSnippet || '', LIMITS.POST_CODE_MAX);
-  const location = sanitizeStr(params.location || '', LIMITS.LOCATION_MAX);
   const imageUrl = sanitizeStr(params.imageUrl || '', LIMITS.URL_MAX);
-  const taggedUids = (params.taggedUids || []).slice(0, LIMITS.TAGGED_UIDS_MAX);
-
+  const location = sanitizeStr(params.location || '', LIMITS.LOCATION_MAX);
   if (!text && !codeSnippet && !imageUrl) {
-    throw new Error('Adicione texto, código ou uma imagem à publicação.');
+    throw new Error('Escreva um texto, código ou anexe uma imagem para publicar.');
   }
 
-  const targetCol =
-    params.wallType === 'group'
-      ? collection(db, 'groups', params.ownerUid, 'posts')
-      : collection(db, 'posts');
-  const postRef = doc(targetCol);
-  const path =
-    params.wallType === 'group'
-      ? `groups/${params.ownerUid}/posts/${postRef.id}`
-      : `posts/${postRef.id}`;
+  const category: PostCategory = VALID_CATEGORIES.includes(params.category)
+    ? params.category
+    : 'Geral';
+  const taggedUids = Array.isArray(params.taggedUids)
+    ? params.taggedUids.slice(0, LIMITS.TAGGED_UIDS_MAX)
+    : [];
 
-  try {
-    await setDoc(postRef, {
-      authorUid: params.author.uid,
-      ownerUid: params.ownerUid,
-      wallType: params.wallType,
-      category: params.category,
+  const { data, error } = await supabase
+    .from('posts')
+    .insert({
+      author_uid: uid,
+      owner_uid: params.ownerUid || uid,
+      wall_type: params.wallType === 'group' ? 'group' : 'user',
+      category,
       text,
-      codeSnippet,
+      code_snippet: codeSnippet,
       location,
-      imageUrl,
-      taggedUids,
-      access: params.wallType === 'group' ? 3 : params.access,
-      likesCount: 0,
-      commentsCount: 0,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-    await awardXpEvent({
-      uid: params.author.uid,
-      action: 'post',
-      points: 15,
-      label: `Publicação técnica em ${params.category}`,
-      refId: postRef.id,
-    });
-    return postRef.id;
-  } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, path);
+      image_url: imageUrl,
+      tagged_uids: taggedUids,
+      access: params.access === 3 ? 3 : 2,
+    })
+    .select('id')
+    .single();
+
+  if (error) mapSupabaseError('createWallPost', error);
+  const postId = String(data.id);
+
+  await supabase.rpc('award_xp', {
+    p_target_uid: uid,
+    p_action: 'post',
+    p_points: 15,
+    p_label: `Publicação técnica (${category})`,
+    p_ref_id: postId,
+  });
+
+  if (params.wallType === 'group' && /^\d+$/.test(params.ownerUid)) {
+    const me = await fetchUserProfile(uid);
+    const { data: grp } = await supabase
+      .from('groups')
+      .select('owner_uid, title')
+      .eq('id', Number(params.ownerUid))
+      .maybeSingle();
+    if (grp && grp.owner_uid !== uid) {
+      await supabase.from('notifications').insert({
+        owner_uid: grp.owner_uid,
+        actor_uid: uid,
+        type: 'wall:post:group',
+        subject_id: postId,
+        text: `${me?.fullname || 'Um membro'} publicou no grupo ${grp.title}.`,
+        url: `/group/${params.ownerUid}`,
+      });
+    }
   }
+
+  return postId;
 }
 
 export async function updateWallPost(
   postId: string,
   text: string,
-  codeSnippet: string,
-  wallType: 'user' | 'group' = 'user',
-  ownerUid?: string
+  codeSnippet: string
 ): Promise<void> {
   const cleanText = sanitizeStr(text, LIMITS.POST_TEXT_MAX);
   const cleanCode = sanitizeStr(codeSnippet, LIMITS.POST_CODE_MAX);
-  if (!cleanText && !cleanCode) {
-    throw new Error('A publicação não pode ficar vazia.');
-  }
-  const ref = postDocRef(postId, wallType, ownerUid);
-  try {
-    await updateDoc(ref, {
+  if (!cleanText && !cleanCode) throw new Error('A publicação não pode ficar vazia.');
+  const { error } = await supabase
+    .from('posts')
+    .update({
       text: cleanText,
-      codeSnippet: cleanCode,
-      updatedAt: serverTimestamp(),
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, ref.path);
-  }
-}
-
-export async function deleteWallPost(
-  postId: string,
-  wallType: 'user' | 'group' = 'user',
-  ownerUid?: string
-): Promise<void> {
-  const ref = postDocRef(postId, wallType, ownerUid);
-  try {
-    await deleteDoc(ref);
-  } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, ref.path);
-  }
-}
-
-export async function fetchPostById(postId: string): Promise<WallPost | null> {
-  const path = `posts/${postId}`;
-  try {
-    const snap = await getDoc(doc(db, 'posts', postId));
-    if (!snap.exists()) return null;
-    return mapWallPost(snap.data(), snap.id);
-  } catch (error) {
-    handleFirestoreError(error, OperationType.GET, path);
-  }
-}
-
-export async function listFeedPosts(viewerUid: string, categoryFilter?: string): Promise<WallPost[]> {
-  const path = 'posts';
-  try {
-    const publicQuery = query(
-      collection(db, 'posts'),
-      where('access', '==', 2),
-      limit(60)
-    );
-    const ownQuery = query(
-      collection(db, 'posts'),
-      where('authorUid', '==', viewerUid),
-      limit(40)
-    );
-    const [pubSnap, ownSnap] = await Promise.all([getDocs(publicQuery), getDocs(ownQuery)]);
-    const postMap = new Map<string, WallPost>();
-    for (const d of pubSnap.docs) postMap.set(d.id, mapWallPost(d.data(), d.id));
-    for (const d of ownSnap.docs) postMap.set(d.id, mapWallPost(d.data(), d.id));
-
-    return Array.from(postMap.values())
-      .filter((p) => p.wallType === 'user')
-      .filter((p) => !categoryFilter || categoryFilter === 'Todas' || p.category === categoryFilter)
-      .sort((a, b) => b.createdAt - a.createdAt);
-  } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, path);
-  }
-}
-
-export async function listProfilePosts(profileUid: string, viewerUid: string, isFriend: boolean): Promise<WallPost[]> {
-  const path = 'posts';
-  try {
-    if (profileUid === viewerUid) {
-      const ownQuery = query(
-        collection(db, 'posts'),
-        where('authorUid', '==', viewerUid),
-        limit(50)
-      );
-      const snap = await getDocs(ownQuery);
-      return snap.docs
-        .map((d) => mapWallPost(d.data(), d.id))
-        .filter((p) => p.wallType === 'user')
-        .sort((a, b) => b.createdAt - a.createdAt);
-    }
-
-    const publicQuery = query(
-      collection(db, 'posts'),
-      where('access', '==', 2),
-      limit(100)
-    );
-    const viewerQuery = query(
-      collection(db, 'posts'),
-      where('authorUid', '==', viewerUid),
-      limit(40)
-    );
-    const [pubSnap, viewerSnap] = await Promise.all([getDocs(publicQuery), getDocs(viewerQuery)]);
-    const postMap = new Map<string, WallPost>();
-    for (const d of pubSnap.docs) postMap.set(d.id, mapWallPost(d.data(), d.id));
-    for (const d of viewerSnap.docs) postMap.set(d.id, mapWallPost(d.data(), d.id));
-
-    return Array.from(postMap.values())
-      .filter((p) => p.wallType === 'user' && (p.authorUid === profileUid || p.ownerUid === profileUid))
-      .filter((p) => p.access === 2 || p.authorUid === viewerUid || isFriend)
-      .sort((a, b) => b.createdAt - a.createdAt);
-  } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, path);
-  }
-}
-
-export async function listGroupPosts(groupId: string): Promise<WallPost[]> {
-  const path = `groups/${groupId}/posts`;
-  try {
-    const q = query(
-      collection(db, 'groups', groupId, 'posts'),
-      where('ownerUid', '==', groupId),
-      limit(50)
-    );
-    const snap = await getDocs(q);
-    return snap.docs
-      .map((d) => mapWallPost(d.data(), d.id))
-      .sort((a, b) => b.createdAt - a.createdAt);
-  } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, path);
-  }
-}
-
-export async function enrichWallPosts(posts: WallPost[], viewerUid: string): Promise<EnrichedPost[]> {
-  if (posts.length === 0) return [];
-
-  const userUids = new Set<string>();
-  const groupIds = new Set<string>();
-  for (const p of posts) {
-    userUids.add(p.authorUid);
-    if (p.wallType === 'user' && p.ownerUid !== p.authorUid) {
-      userUids.add(p.ownerUid);
-    }
-    if (p.wallType === 'group') {
-      groupIds.add(p.ownerUid);
-    }
-    for (const t of p.taggedUids) userUids.add(t);
-  }
-
-  const [usersMap, groupsMap] = await Promise.all([
-    fetchUsersMap(Array.from(userUids)),
-    (async () => {
-      const gMap = new Map<string, Group>();
-      await Promise.all(
-        Array.from(groupIds).map(async (gid) => {
-          const g = await fetchGroupById(gid).catch(() => null);
-          if (g) gMap.set(gid, g);
-        })
-      );
-      return gMap;
-    })(),
-  ]);
-
-  const enrichedList = await Promise.all(
-    posts.map(async (post) => {
-      const commentsCol = postSubcollection(post.id, 'comments', post.wallType, post.ownerUid);
-      const reactionsCol = postSubcollection(post.id, 'reactions', post.wallType, post.ownerUid);
-
-      const commentsSnap = await getDocs(
-        query(commentsCol, where('postId', '==', post.id), limit(30))
-      ).catch((err) => handleFirestoreError(err, OperationType.LIST, commentsCol.path));
-
-      const reactionsSnap = await getDocs(
-        query(reactionsCol, where('postId', '==', post.id), limit(100))
-      ).catch((err) => handleFirestoreError(err, OperationType.LIST, reactionsCol.path));
-
-      const commentAuthorUids = commentsSnap.docs.map((d) => String(d.data().authorUid || ''));
-      const missingCommentAuthors = commentAuthorUids.filter((id) => id && !usersMap.has(id));
-      if (missingCommentAuthors.length > 0) {
-        const extra = await fetchUsersMap(missingCommentAuthors);
-        extra.forEach((v, k) => usersMap.set(k, v));
-      }
-
-      const comments: EnrichedComment[] = commentsSnap.docs
-        .map((d): PostComment => ({
-          id: d.id,
-          postId: String(d.data().postId || post.id),
-          authorUid: String(d.data().authorUid || ''),
-          text: String(d.data().text || ''),
-          createdAt: toUnixSec(d.data().createdAt),
-        }))
-        .sort((a, b) => a.createdAt - b.createdAt)
-        .map((c) => ({
-          ...c,
-          author: usersMap.get(c.authorUid) || fallbackProfile(c.authorUid),
-        }));
-
-      const reactionCounts: Partial<Record<ReactionType, number>> = {};
-      let viewerReaction: ReactionType | null = null;
-      for (const rDoc of reactionsSnap.docs) {
-        const r = rDoc.data() as Partial<PostReaction>;
-        if (r.subtype) {
-          reactionCounts[r.subtype] = (reactionCounts[r.subtype] || 0) + 1;
-          if (rDoc.id === viewerUid || r.userId === viewerUid) {
-            viewerReaction = r.subtype;
-          }
-        }
-      }
-
-      const author = usersMap.get(post.authorUid) || fallbackProfile(post.authorUid);
-      const targetOwner =
-        post.wallType === 'user' && post.ownerUid !== post.authorUid
-          ? usersMap.get(post.ownerUid) || null
-          : null;
-      const targetGroup = post.wallType === 'group' ? groupsMap.get(post.ownerUid) || null : null;
-      const taggedFriends = post.taggedUids
-        .map((id) => usersMap.get(id))
-        .filter((u): u is UserProfile => Boolean(u));
-
-      return {
-        post,
-        author,
-        targetOwner,
-        targetGroup,
-        taggedFriends,
-        comments,
-        reactionCounts,
-        viewerReaction,
-      };
+      code_snippet: cleanCode,
+      updated_at: new Date().toISOString(),
     })
-  );
-
-  return enrichedList;
+    .eq('id', Number(postId));
+  if (error) mapSupabaseError('updateWallPost', error);
 }
 
-function fallbackProfile(uid: string): UserProfile {
-  return {
-    uid,
-    username: 'membro',
-    usernameLower: 'membro',
-    firstName: 'Membro',
-    lastName: 'Solvex',
-    fullname: 'Membro Solvex',
-    specialty: 'Comunidade Solvex',
-    gender: 'other',
-    bio: '',
-    avatarUrl: DEFAULT_AVATAR,
-    coverUrl: DEFAULT_COVER,
-    visibility: 'public',
-    xp: 0,
-    lastActivity: 0,
-    createdAt: 0,
-    updatedAt: 0,
-  };
+export async function deleteWallPost(postId: string): Promise<void> {
+  const { error } = await supabase.from('posts').delete().eq('id', Number(postId));
+  if (error) mapSupabaseError('deleteWallPost', error);
 }
 
-export async function togglePostReaction(
-  postId: string,
-  postAuthorUid: string,
-  actor: UserProfile,
-  subtype: ReactionType,
-  wallType: 'user' | 'group' = 'user',
-  ownerUid?: string
-): Promise<void> {
-  const reactionsCol = postSubcollection(postId, 'reactions', wallType, ownerUid);
-  const reactionRef = doc(reactionsCol, actor.uid);
-  const postRef = postDocRef(postId, wallType, ownerUid);
-  try {
-    const existingSnap = await getDoc(reactionRef);
-    const batch = writeBatch(db);
-
-    if (existingSnap.exists()) {
-      const currentSubtype = existingSnap.data().subtype as ReactionType;
-      if (currentSubtype === subtype) {
-        batch.delete(reactionRef);
-        batch.update(postRef, {
-          likesCount: increment(-1),
-          updatedAt: serverTimestamp(),
-        });
-      } else {
-        batch.update(reactionRef, {
-          postId,
-          userId: actor.uid,
-          subtype,
-          updatedAt: serverTimestamp(),
-        });
-      }
-    } else {
-      batch.set(reactionRef, {
-        postId,
-        userId: actor.uid,
-        subtype,
-        updatedAt: serverTimestamp(),
-      });
-      batch.update(postRef, {
-        likesCount: increment(1),
-        updatedAt: serverTimestamp(),
-      });
-      if (postAuthorUid !== actor.uid) {
-        const notifRef = doc(collection(db, 'users', postAuthorUid, 'notifications'));
-        batch.set(notifRef, {
-          ownerUid: postAuthorUid,
-          actorUid: actor.uid,
-          type: 'like:post',
-          subjectId: postId,
-          text: `${actor.fullname} reagiu à sua publicação técnica.`,
-          url: wallType === 'group' && ownerUid ? `/group/${ownerUid}` : `/post/view/${postId}`,
-          viewed: false,
-          createdAt: serverTimestamp(),
-        });
-      }
-    }
-    await batch.commit();
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, reactionRef.path);
-  }
+export async function togglePostReaction(postId: string, subtype: ReactionType): Promise<void> {
+  const { error } = await supabase.rpc('toggle_post_reaction_rpc', {
+    p_post_id: Number(postId),
+    p_subtype: subtype,
+  });
+  if (error) mapSupabaseError('togglePostReaction', error);
 }
 
 export async function addPostComment(
   postId: string,
-  postAuthorUid: string,
-  actor: UserProfile,
   text: string,
-  wallType: 'user' | 'group' = 'user',
-  ownerUid?: string
+  parentCommentId?: string | null
 ): Promise<void> {
-  const cleanText = sanitizeStr(text, LIMITS.COMMENT_TEXT_MAX);
-  if (!cleanText) throw new Error('O comentário não pode ficar vazio.');
+  const { uid } = await requireUidAndEmail();
+  const clean = sanitizeStr(text, LIMITS.COMMENT_TEXT_MAX);
+  if (!clean) throw new Error('O comentário não pode ficar vazio.');
 
-  const commentsCol = postSubcollection(postId, 'comments', wallType, ownerUid);
-  const commentRef = doc(commentsCol);
-  const postRef = postDocRef(postId, wallType, ownerUid);
+  const pid = Number(postId);
+  const parentIdNum = parentCommentId && /^\d+$/.test(parentCommentId) ? Number(parentCommentId) : null;
 
-  try {
-    const batch = writeBatch(db);
-    batch.set(commentRef, {
-      postId,
-      authorUid: actor.uid,
-      text: cleanText,
-      createdAt: serverTimestamp(),
+  const [{ data: postRow }, { data: parentRow }] = await Promise.all([
+    supabase.from('posts').select('author_uid').eq('id', pid).maybeSingle(),
+    parentIdNum
+      ? supabase.from('post_comments').select('author_uid').eq('id', parentIdNum).maybeSingle()
+      : Promise.resolve({ data: null }),
+  ]);
+
+  const insertPayload: Record<string, unknown> = {
+    post_id: pid,
+    author_uid: uid,
+    text: clean,
+  };
+  if (parentIdNum) {
+    insertPayload.parent_comment_id = parentIdNum;
+  }
+
+  let { data, error } = await supabase
+    .from('post_comments')
+    .insert(insertPayload)
+    .select('id')
+    .single();
+
+  if (
+    error &&
+    parentIdNum &&
+    (error.code === '42703' || error.code === 'PGRST204' || error.message?.includes('parent_comment_id'))
+  ) {
+    const fallbackRes = await supabase
+      .from('post_comments')
+      .insert({ post_id: pid, author_uid: uid, text: clean })
+      .select('id')
+      .single();
+    data = fallbackRes.data;
+    error = fallbackRes.error;
+  }
+
+  if (error || !data) mapSupabaseError('addPostComment', error);
+
+  await supabase.rpc('award_xp', {
+    p_target_uid: uid,
+    p_action: 'comment',
+    p_points: 5,
+    p_label: parentIdNum ? 'Resposta em comentário' : 'Comentário técnico',
+    p_ref_id: String(data.id),
+  });
+
+  const notifyUid =
+    parentRow && parentRow.author_uid !== uid
+      ? String(parentRow.author_uid)
+      : postRow && postRow.author_uid !== uid
+        ? String(postRow.author_uid)
+        : null;
+
+  if (notifyUid) {
+    const me = await fetchUserProfile(uid);
+    await supabase.from('notifications').insert({
+      owner_uid: notifyUid,
+      actor_uid: uid,
+      type: 'comments:post',
+      subject_id: String(pid),
+      text:
+        parentRow && parentRow.author_uid === notifyUid
+          ? `${me?.fullname || 'Um pesquisador'} respondeu ao seu comentário.`
+          : `${me?.fullname || 'Um pesquisador'} comentou na sua publicação.`,
+      url: `/post/view/${pid}`,
     });
-    batch.update(postRef, {
-      commentsCount: increment(1),
-      updatedAt: serverTimestamp(),
-    });
-    if (postAuthorUid !== actor.uid) {
-      const notifRef = doc(collection(db, 'users', postAuthorUid, 'notifications'));
-      batch.set(notifRef, {
-        ownerUid: postAuthorUid,
-        actorUid: actor.uid,
-        type: 'comments:post',
-        subjectId: postId,
-        text: `${actor.fullname} comentou na sua publicação técnica.`,
-        url: wallType === 'group' && ownerUid ? `/group/${ownerUid}` : `/post/view/${postId}`,
-        viewed: false,
-        createdAt: serverTimestamp(),
-      });
-    }
-    await batch.commit();
-    await awardXpEvent({
-      uid: actor.uid,
-      action: 'comment',
-      points: 5,
-      label: 'Comentário em publicação técnica',
-      refId: commentRef.id,
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, commentsCol.path);
   }
 }
 
-export async function deletePostComment(
-  postId: string,
+export async function toggleCommentReaction(
   commentId: string,
-  wallType: 'user' | 'group' = 'user',
-  ownerUid?: string
+  subtype: ReactionType = 'like'
 ): Promise<void> {
-  const commentsCol = postSubcollection(postId, 'comments', wallType, ownerUid);
-  const commentRef = doc(commentsCol, commentId);
-  const postRef = postDocRef(postId, wallType, ownerUid);
-  try {
-    const batch = writeBatch(db);
-    batch.delete(commentRef);
-    batch.update(postRef, {
-      commentsCount: increment(-1),
-      updatedAt: serverTimestamp(),
-    });
-    await batch.commit();
-  } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, commentRef.path);
-  }
-}
-
-export async function listMyGroups(viewerUid: string): Promise<Group[]> {
-  const path = 'groups';
-  try {
-    const ownQ = query(collection(db, 'groups'), where('ownerUid', '==', viewerUid), limit(40));
-    const memQ = query(
-      collection(db, 'users', viewerUid, 'groupMemberships'),
-      where('uid', '==', viewerUid),
-      limit(50)
+  const { error } = await supabase.rpc('toggle_comment_reaction_rpc', {
+    p_comment_id: Number(commentId),
+    p_subtype: subtype,
+  });
+  if (!error) return;
+  if (
+    error.code === 'PGRST202' ||
+    error.code === '42883' ||
+    error.message?.includes('Could not find the function')
+  ) {
+    throw new Error(
+      'Execute o script atualizado (supabase/schema.sql) no Supabase SQL Editor para ativar reações em comentários.'
     );
-    const [ownSnap, memSnap] = await Promise.all([getDocs(ownQ), getDocs(memQ)]);
-    const map = new Map<string, Group>();
-    for (const d of ownSnap.docs) {
-      map.set(d.id, mapGroup(d.data(), d.id));
-    }
-    const missingIds = memSnap.docs
-      .map((d) => String(d.data().groupId || d.id))
-      .filter((gid) => gid && !map.has(gid));
-
-    if (missingIds.length > 0) {
-      const fetched = await Promise.all(
-        missingIds.map((gid) => fetchGroupById(gid).catch(() => null))
-      );
-      for (const g of fetched) {
-        if (g) map.set(g.id, g);
-      }
-    }
-    return Array.from(map.values()).sort((a, b) => b.createdAt - a.createdAt);
-  } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, path);
   }
+  mapSupabaseError('toggleCommentReaction', error);
 }
 
-export async function fetchMyGroupInvites(uid: string): Promise<GroupInviteItem[]> {
-  const path = `users/${uid}/groupInvites`;
-  try {
-    const q = query(collection(db, 'users', uid, 'groupInvites'), where('invitedUid', '==', uid), limit(30));
-    const snap = await getDocs(q);
-    return snap.docs
-      .map((d) => ({
-        groupId: String(d.data().groupId || d.id),
-        groupTitle: String(d.data().groupTitle || 'Comunidade Privada'),
-        invitedUid: String(d.data().invitedUid || uid),
-        invitedByUid: String(d.data().invitedByUid || ''),
-        createdAt: toUnixSec(d.data().createdAt),
-      }))
-      .sort((a, b) => b.createdAt - a.createdAt);
-  } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, path);
-  }
+export async function deletePostComment(_postId: string, commentId: string): Promise<void> {
+  const { error } = await supabase.from('post_comments').delete().eq('id', Number(commentId));
+  if (error) mapSupabaseError('deletePostComment', error);
 }
 
-export async function fetchGroupPendingInviteUids(groupId: string): Promise<string[]> {
-  const path = `groups/${groupId}/invites`;
-  try {
-    const q = query(collection(db, 'groups', groupId, 'invites'), where('groupId', '==', groupId), limit(60));
-    const snap = await getDocs(q);
-    return snap.docs.map((d) => String(d.data().invitedUid || d.id));
-  } catch {
-    return [];
-  }
-}
+// Groups
+export async function listMyAndPublicGroups(): Promise<{
+  groups: Group[];
+  invites: GroupInviteItem[];
+}> {
+  const { uid } = await requireUidAndEmail();
+  const [groupsRes, membersRes, invitesRes] = await Promise.all([
+    supabase.from('groups').select('*').order('updated_at', { ascending: false }).limit(80),
+    supabase.from('group_members').select('group_id').eq('uid', uid),
+    supabase.from('group_invites').select('*').eq('invited_uid', uid),
+  ]);
 
-export async function inviteUserToGroup(params: {
-  group: Group;
-  actor: UserProfile;
-  targetUid: string;
-}): Promise<void> {
-  if (params.targetUid === params.actor.uid) return;
-  const path = `groups/${params.group.id}/invites/${params.targetUid}`;
-  try {
-    const batch = writeBatch(db);
-    batch.set(doc(db, 'groups', params.group.id, 'invites', params.targetUid), {
-      groupId: params.group.id,
-      invitedUid: params.targetUid,
-      invitedByUid: params.actor.uid,
-      createdAt: serverTimestamp(),
-    });
-    batch.set(doc(db, 'users', params.targetUid, 'groupInvites', params.group.id), {
-      groupId: params.group.id,
-      groupTitle: sanitizeStr(params.group.title, LIMITS.GROUP_TITLE_MAX),
-      invitedUid: params.targetUid,
-      invitedByUid: params.actor.uid,
-      createdAt: serverTimestamp(),
-    });
-    const notifRef = doc(collection(db, 'users', params.targetUid, 'notifications'));
-    batch.set(notifRef, {
-      ownerUid: params.targetUid,
-      actorUid: params.actor.uid,
-      type: 'group:invite',
-      subjectId: params.group.id,
-      text: `${params.actor.fullname} convidou você para a comunidade privada "${params.group.title}".`,
-      url: '/groups/all',
-      viewed: false,
-      createdAt: serverTimestamp(),
-    });
-    await batch.commit();
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
-  }
-}
+  if (groupsRes.error) mapSupabaseError('listMyAndPublicGroups', groupsRes.error);
 
-export async function acceptGroupInvite(groupId: string, uid: string): Promise<void> {
-  const batch = writeBatch(db);
-  batch.set(doc(db, 'groups', groupId, 'members', uid), {
-    groupId,
-    uid,
-    role: 'member',
-    joinedAt: serverTimestamp(),
-  });
-  batch.set(doc(db, 'users', uid, 'groupMemberships', groupId), {
-    groupId,
-    uid,
-    role: 'member',
-    joinedAt: serverTimestamp(),
-  });
-  batch.update(doc(db, 'groups', groupId), {
-    membersCount: increment(1),
-    updatedAt: serverTimestamp(),
-  });
-  batch.delete(doc(db, 'groups', groupId, 'invites', uid));
-  batch.delete(doc(db, 'users', uid, 'groupInvites', groupId));
+  const memberSet = new Set((membersRes.data || []).map((m) => String(m.group_id)));
+  const groups = (groupsRes.data || []).map((g) => mapGroupRow(g, memberSet.has(String(g.id))));
+  const titleMap = new Map(groups.map((g) => [g.id, g.title]));
 
-  try {
-    await batch.commit();
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `groups/${groupId}/members/${uid}`);
-  }
-}
+  const invites: GroupInviteItem[] = (invitesRes.data || []).map((inv) => ({
+    groupId: String(inv.group_id),
+    groupTitle: titleMap.get(String(inv.group_id)) || 'Grupo Solvex',
+    invitedUid: String(inv.invited_uid),
+    invitedByUid: String(inv.invited_by_uid),
+    createdAt: toUnixSec(inv.created_at),
+  }));
 
-export async function declineGroupInvite(groupId: string, uid: string): Promise<void> {
-  const batch = writeBatch(db);
-  batch.delete(doc(db, 'groups', groupId, 'invites', uid));
-  batch.delete(doc(db, 'users', uid, 'groupInvites', groupId));
-  try {
-    await batch.commit();
-  } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, `users/${uid}/groupInvites/${groupId}`);
-  }
-}
-
-export async function fetchGroupById(groupId: string): Promise<Group | null> {
-  const path = `groups/${groupId}`;
-  try {
-    const snap = await getDoc(doc(db, 'groups', groupId));
-    if (!snap.exists()) return null;
-    return mapGroup(snap.data(), snap.id);
-  } catch (error) {
-    handleFirestoreError(error, OperationType.GET, path);
-  }
-}
-
-export async function fetchGroupMembers(groupId: string): Promise<GroupMember[]> {
-  const path = `groups/${groupId}/members`;
-  try {
-    const q = query(collection(db, 'groups', groupId, 'members'), where('groupId', '==', groupId), limit(100));
-    const snap = await getDocs(q);
-    return snap.docs.map((d) => ({
-      groupId: String(d.data().groupId || groupId),
-      uid: String(d.data().uid || d.id),
-      role: d.data().role === 'owner' ? 'owner' : 'member',
-      joinedAt: toUnixSec(d.data().joinedAt),
-    }));
-  } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, path);
-  }
+  return { groups, invites };
 }
 
 export async function createGroup(params: {
-  ownerUid: string;
   title: string;
   description: string;
   privacy: PrivacyLevel;
 }): Promise<string> {
   const title = sanitizeStr(params.title, LIMITS.GROUP_TITLE_MAX);
-  const description = sanitizeStr(params.description, LIMITS.GROUP_DESC_MAX);
   if (title.length < LIMITS.GROUP_TITLE_MIN) {
-    throw new Error('O nome da comunidade deve ter pelo menos 2 caracteres.');
+    throw new Error('O nome do grupo deve ter pelo menos 2 caracteres.');
   }
-
-  const groupRef = doc(collection(db, 'groups'));
-  const memberRef = doc(db, 'groups', groupRef.id, 'members', params.ownerUid);
-  const membershipRef = doc(db, 'users', params.ownerUid, 'groupMemberships', groupRef.id);
-
-  try {
-    const batch = writeBatch(db);
-    batch.set(groupRef, {
-      ownerUid: params.ownerUid,
-      title,
-      description,
-      privacy: 3,
-      coverUrl: DEFAULT_COVER,
-      membersCount: 1,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-    batch.set(memberRef, {
-      groupId: groupRef.id,
-      uid: params.ownerUid,
-      role: 'owner',
-      joinedAt: serverTimestamp(),
-    });
-    batch.set(membershipRef, {
-      groupId: groupRef.id,
-      uid: params.ownerUid,
-      role: 'owner',
-      joinedAt: serverTimestamp(),
-    });
-    await batch.commit();
-    return groupRef.id;
-  } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, `groups/${groupRef.id}`);
-  }
+  const { data, error } = await supabase.rpc('create_group_rpc', {
+    p_title: title,
+    p_description: sanitizeStr(params.description, LIMITS.GROUP_DESC_MAX),
+    p_privacy: params.privacy === 2 ? 2 : 3,
+  });
+  if (error) mapSupabaseError('createGroup', error);
+  return String(data);
 }
 
-export async function leaveGroup(groupId: string, uid: string): Promise<void> {
-  const batch = writeBatch(db);
-  batch.delete(doc(db, 'groups', groupId, 'members', uid));
-  batch.delete(doc(db, 'users', uid, 'groupMemberships', groupId));
-  batch.update(doc(db, 'groups', groupId), {
-    membersCount: increment(-1),
-    updatedAt: serverTimestamp(),
-  });
-  try {
-    await batch.commit();
-  } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, `groups/${groupId}/members/${uid}`);
+export async function fetchGroupWorkspace(groupId: string): Promise<GroupWorkspaceData | null> {
+  const { uid } = await requireUidAndEmail();
+  const gid = Number(groupId);
+  if (!Number.isInteger(gid) || gid <= 0) return null;
+
+  const { data: grpRow, error: grpErr } = await supabase
+    .from('groups')
+    .select('*')
+    .eq('id', gid)
+    .maybeSingle();
+  if (grpErr) mapSupabaseError('fetchGroupWorkspace', grpErr);
+  if (!grpRow) return null;
+
+  const { data: memberRows } = await supabase
+    .from('group_members')
+    .select('*')
+    .eq('group_id', gid);
+
+  const members = (memberRows || []).map((m) => ({
+    groupId: String(m.group_id),
+    uid: String(m.uid),
+    role: (m.role as 'owner' | 'admin' | 'member') || 'member',
+    joinedAt: toUnixSec(m.joined_at),
+  }));
+
+  const viewerMembership = members.find((m) => m.uid === uid) || null;
+  const isMember = Boolean(viewerMembership);
+  const viewerRole = viewerMembership?.role || null;
+  const isGroupAdmin = viewerRole === 'owner' || viewerRole === 'admin';
+
+  if (!isMember && Number(grpRow.privacy) !== 3) {
+    return null;
   }
+
+  const [postsRes, messagesRes, pollsRes, invitesRes] = await Promise.all([
+    supabase
+      .from('posts')
+      .select('*')
+      .eq('wall_type', 'group')
+      .eq('owner_uid', String(gid))
+      .order('created_at', { ascending: false })
+      .limit(50),
+    isMember
+      ? supabase
+          .from('group_messages')
+          .select('*')
+          .eq('group_id', gid)
+          .order('created_at', { ascending: true })
+          .limit(100)
+      : Promise.resolve({ data: [] }),
+    isMember
+      ? supabase
+          .from('group_polls')
+          .select('*')
+          .eq('group_id', gid)
+          .order('created_at', { ascending: false })
+      : Promise.resolve({ data: [] }),
+    isGroupAdmin
+      ? supabase.from('group_invites').select('invited_uid').eq('group_id', gid)
+      : Promise.resolve({ data: [] }),
+  ]);
+
+  const posts = await enrichPostRows((postsRes.data || []) as Record<string, unknown>[], uid);
+
+  const pollRows = pollsRes.data || [];
+  let votesRows: Record<string, unknown>[] = [];
+  if (pollRows.length > 0) {
+    const { data: vData } = await supabase
+      .from('group_poll_votes')
+      .select('*')
+      .in(
+        'poll_id',
+        pollRows.map((p) => Number(p.id))
+      );
+    votesRows = (vData || []) as Record<string, unknown>[];
+  }
+
+  const polls: GroupPoll[] = pollRows.map((p) => {
+    const options = Array.isArray(p.options) ? p.options.map(String) : [];
+    const counts = new Array(options.length).fill(0) as number[];
+    let viewerVote: number | null = null;
+    const pVotes = votesRows.filter((v) => Number(v.poll_id) === Number(p.id));
+    for (const v of pVotes) {
+      const idx = Number(v.option_index);
+      if (idx >= 0 && idx < counts.length) counts[idx] += 1;
+      if (String(v.uid) === uid) viewerVote = idx;
+    }
+    return {
+      id: String(p.id),
+      groupId: String(p.group_id),
+      creatorUid: String(p.creator_uid),
+      question: String(p.question),
+      options,
+      counts,
+      totalVotes: pVotes.length,
+      viewerVote,
+      isClosed: Boolean(p.is_closed),
+      createdAt: toUnixSec(p.created_at),
+    };
+  });
+
+  const messages: GroupMessage[] = (messagesRes.data || []).map((m) => ({
+    id: String(m.id),
+    groupId: String(m.group_id),
+    authorUid: String(m.author_uid),
+    text: String(m.text),
+    createdAt: toUnixSec(m.created_at),
+  }));
+
+  return {
+    group: mapGroupRow(grpRow, isMember),
+    viewerRole,
+    isMember,
+    isGroupAdmin,
+    members,
+    pendingInviteUids: (invitesRes.data || []).map((i) => String(i.invited_uid)),
+    posts,
+    messages,
+    polls,
+  };
+}
+
+export async function updateGroupSettings(
+  groupId: string,
+  params: {
+    title?: string;
+    description?: string;
+    privacy: PrivacyLevel;
+    whoCanMessage: GroupMessagePolicy;
+  }
+): Promise<Group> {
+  const gid = Number(groupId);
+  const patch: Record<string, unknown> = {
+    privacy: params.privacy === 2 ? 2 : 3,
+    who_can_message: params.whoCanMessage === 'admins' ? 'admins' : 'all',
+    updated_at: new Date().toISOString(),
+  };
+  if (params.title !== undefined) {
+    const clean = sanitizeStr(params.title, LIMITS.GROUP_TITLE_MAX);
+    if (clean.length < LIMITS.GROUP_TITLE_MIN) {
+      throw new Error('O nome do grupo deve ter pelo menos 2 caracteres.');
+    }
+    patch.title = clean;
+  }
+  if (params.description !== undefined) {
+    patch.description = sanitizeStr(params.description, LIMITS.GROUP_DESC_MAX);
+  }
+  const { data, error } = await supabase
+    .from('groups')
+    .update(patch)
+    .eq('id', gid)
+    .select('*')
+    .single();
+  if (error) mapSupabaseError('updateGroupSettings', error);
+  return mapGroupRow(data, true);
+}
+
+export async function joinPublicGroup(groupId: string): Promise<void> {
+  const { error } = await supabase.rpc('join_public_group_rpc', { p_group_id: Number(groupId) });
+  if (error) mapSupabaseError('joinPublicGroup', error);
+}
+
+export async function inviteUserToGroup(groupId: string, targetUid: string): Promise<void> {
+  const { uid } = await requireUidAndEmail();
+  const gid = Number(groupId);
+
+  const { error } = await supabase.from('group_invites').upsert(
+    {
+      group_id: gid,
+      invited_uid: targetUid,
+      invited_by_uid: uid,
+    },
+    { onConflict: 'group_id,invited_uid' }
+  );
+  if (error) mapSupabaseError('inviteUserToGroup', error);
+
+  const [me, grpRes] = await Promise.all([
+    fetchUserProfile(uid),
+    supabase.from('groups').select('title').eq('id', gid).maybeSingle(),
+  ]);
+
+  await supabase.from('notifications').insert({
+    owner_uid: targetUid,
+    actor_uid: uid,
+    type: 'group:invite',
+    subject_id: String(gid),
+    text: `${me?.fullname || 'Um membro'} convidou você para o grupo ${grpRes.data?.title || 'Solvex'}.`,
+    url: '/groups/all',
+  });
+}
+
+export async function acceptGroupInvite(groupId: string): Promise<void> {
+  const { error } = await supabase.rpc('accept_group_invite_rpc', { p_group_id: Number(groupId) });
+  if (error) mapSupabaseError('acceptGroupInvite', error);
+}
+
+export async function declineGroupInvite(groupId: string): Promise<void> {
+  const { uid } = await requireUidAndEmail();
+  const { error } = await supabase
+    .from('group_invites')
+    .delete()
+    .eq('group_id', Number(groupId))
+    .eq('invited_uid', uid);
+  if (error) mapSupabaseError('declineGroupInvite', error);
+}
+
+export async function leaveGroup(groupId: string): Promise<void> {
+  const { error } = await supabase.rpc('leave_group_rpc', { p_group_id: Number(groupId) });
+  if (error) mapSupabaseError('leaveGroup', error);
 }
 
 export async function removeGroupMember(groupId: string, targetUid: string): Promise<void> {
-  const batch = writeBatch(db);
-  batch.delete(doc(db, 'groups', groupId, 'members', targetUid));
-  batch.delete(doc(db, 'users', targetUid, 'groupMemberships', groupId));
-  batch.update(doc(db, 'groups', groupId), {
-    membersCount: increment(-1),
-    updatedAt: serverTimestamp(),
+  const { error } = await supabase.rpc('remove_group_member_rpc', {
+    p_group_id: Number(groupId),
+    p_target_uid: targetUid,
   });
-  try {
-    await batch.commit();
-  } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, `groups/${groupId}/members/${targetUid}`);
-  }
+  if (error) mapSupabaseError('removeGroupMember', error);
 }
 
+export async function setGroupMemberRole(
+  groupId: string,
+  targetUid: string,
+  role: 'admin' | 'member'
+): Promise<void> {
+  const { error } = await supabase
+    .from('group_members')
+    .update({ role: role === 'admin' ? 'admin' : 'member' })
+    .eq('group_id', Number(groupId))
+    .eq('uid', targetUid);
+  if (error) mapSupabaseError('setGroupMemberRole', error);
+}
+
+export async function sendGroupMessage(groupId: string, text: string): Promise<GroupMessage> {
+  const { uid } = await requireUidAndEmail();
+  const clean = sanitizeStr(text, LIMITS.MESSAGE_TEXT_MAX);
+  if (!clean) throw new Error('Escreva uma mensagem antes de enviar.');
+  const { data, error } = await supabase
+    .from('group_messages')
+    .insert({ group_id: Number(groupId), author_uid: uid, text: clean })
+    .select('*')
+    .single();
+  if (error) mapSupabaseError('sendGroupMessage', error);
+  return {
+    id: String(data.id),
+    groupId: String(data.group_id),
+    authorUid: String(data.author_uid),
+    text: String(data.text),
+    createdAt: toUnixSec(data.created_at),
+  };
+}
+
+export async function deleteGroupMessage(_groupId: string, messageId: string): Promise<void> {
+  const { error } = await supabase.from('group_messages').delete().eq('id', Number(messageId));
+  if (error) mapSupabaseError('deleteGroupMessage', error);
+}
+
+export async function createGroupPoll(
+  groupId: string,
+  question: string,
+  options: string[]
+): Promise<void> {
+  const { uid } = await requireUidAndEmail();
+  const cleanQ = sanitizeStr(question, 300);
+  const cleanOpts = options.map((o) => sanitizeStr(o, 120)).filter(Boolean);
+  if (!cleanQ || cleanOpts.length < 2) {
+    throw new Error('Informe a pergunta e pelo menos 2 opções para a enquete.');
+  }
+  const { error } = await supabase.from('group_polls').insert({
+    group_id: Number(groupId),
+    creator_uid: uid,
+    question: cleanQ,
+    options: cleanOpts,
+  });
+  if (error) mapSupabaseError('createGroupPoll', error);
+}
+
+export async function voteGroupPoll(
+  _groupId: string,
+  pollId: string,
+  optionIndex: number
+): Promise<void> {
+  const { uid } = await requireUidAndEmail();
+  const { error } = await supabase.from('group_poll_votes').upsert(
+    {
+      poll_id: Number(pollId),
+      uid,
+      option_index: optionIndex,
+    },
+    { onConflict: 'poll_id,uid' }
+  );
+  if (error) mapSupabaseError('voteGroupPoll', error);
+}
+
+export async function toggleGroupPollClosed(_groupId: string, pollId: string): Promise<void> {
+  const pid = Number(pollId);
+  const { data: poll } = await supabase
+    .from('group_polls')
+    .select('is_closed')
+    .eq('id', pid)
+    .single();
+  const { error } = await supabase
+    .from('group_polls')
+    .update({ is_closed: !poll?.is_closed })
+    .eq('id', pid);
+  if (error) mapSupabaseError('toggleGroupPollClosed', error);
+}
+
+// Direct Messages & Notifications
 export function getConversationId(uid1: string, uid2: string): string {
   return uid1 < uid2 ? `${uid1}_${uid2}` : `${uid2}_${uid1}`;
 }
 
-export function subscribeUserConversations(
-  uid: string,
-  onData: (conversations: Conversation[]) => void
-): Unsubscribe {
-  const qA = query(collection(db, 'conversations'), where('participantA', '==', uid), limit(30));
-  const qB = query(collection(db, 'conversations'), where('participantB', '==', uid), limit(30));
+export async function fetchUserConversations(): Promise<Conversation[]> {
+  const { uid } = await requireUidAndEmail();
+  const { data, error } = await supabase
+    .from('conversations')
+    .select('*')
+    .or(`participant_a.eq.${uid},participant_b.eq.${uid}`)
+    .order('updated_at', { ascending: false })
+    .limit(40);
+  if (error) mapSupabaseError('fetchUserConversations', error);
+  return (data || []).map(mapConversationRow);
+}
 
-  const mapA = new Map<string, Conversation>();
-  const mapB = new Map<string, Conversation>();
+export async function fetchConversationMessages(conversationId: string): Promise<DirectMessage[]> {
+  const { data, error } = await supabase
+    .from('direct_messages')
+    .select('*')
+    .eq('conversation_id', conversationId)
+    .order('created_at', { ascending: true })
+    .limit(100);
+  if (error) mapSupabaseError('fetchConversationMessages', error);
+  return (data || []).map((m) => ({
+    id: String(m.id),
+    conversationId: String(m.conversation_id),
+    fromUid: String(m.from_uid),
+    toUid: String(m.to_uid),
+    text: String(m.text),
+    viewed: Boolean(m.viewed),
+    createdAt: toUnixSec(m.created_at),
+  }));
+}
 
-  const emit = () => {
-    const merged = new Map<string, Conversation>([...mapA, ...mapB]);
-    const sorted = Array.from(merged.values()).sort((a, b) => b.updatedAt - a.updatedAt);
-    onData(sorted);
-  };
-
-  const toConv = (id: string, d: Record<string, unknown>): Conversation => ({
-    id,
-    participantA: String(d.participantA || ''),
-    participantB: String(d.participantB || ''),
-    lastMessage: String(d.lastMessage || ''),
-    lastSenderUid: String(d.lastSenderUid || ''),
-    unreadByA: Number(d.unreadByA || 0),
-    unreadByB: Number(d.unreadByB || 0),
-    updatedAt: toUnixSec(d.updatedAt),
+export async function sendDirectMessage(toUid: string, text: string): Promise<void> {
+  const clean = sanitizeStr(text, LIMITS.MESSAGE_TEXT_MAX);
+  if (!clean) throw new Error('Escreva uma mensagem antes de enviar.');
+  const { error } = await supabase.rpc('send_direct_message_rpc', {
+    p_to_uid: toUid,
+    p_text: clean,
   });
+  if (error) mapSupabaseError('sendDirectMessage', error);
+}
 
-  const unsubA = onSnapshot(
-    qA,
-    (snap) => {
-      mapA.clear();
-      snap.docs.forEach((docSnap) => mapA.set(docSnap.id, toConv(docSnap.id, docSnap.data())));
-      emit();
-    },
-    (err) => handleFirestoreError(err, OperationType.LIST, 'conversations')
-  );
+export async function markConversationRead(conversationId: string): Promise<void> {
+  const { error } = await supabase.rpc('mark_conversation_read_rpc', {
+    p_conv_id: conversationId,
+  });
+  if (error) mapSupabaseError('markConversationRead', error);
+}
 
-  const unsubB = onSnapshot(
-    qB,
-    (snap) => {
-      mapB.clear();
-      snap.docs.forEach((docSnap) => mapB.set(docSnap.id, toConv(docSnap.id, docSnap.data())));
-      emit();
-    },
-    (err) => handleFirestoreError(err, OperationType.LIST, 'conversations')
-  );
+export async function fetchUserNotifications(): Promise<NotificationItem[]> {
+  const { uid } = await requireUidAndEmail();
+  const { data, error } = await supabase
+    .from('notifications')
+    .select('*')
+    .eq('owner_uid', uid)
+    .order('created_at', { ascending: false })
+    .limit(40);
+  if (error) mapSupabaseError('fetchUserNotifications', error);
+  return (data || []).map(mapNotificationRow);
+}
 
-  return () => {
-    unsubA();
-    unsubB();
+export async function markNotificationsRead(unreadIds: string[]): Promise<void> {
+  if (unreadIds.length === 0) return;
+  const ids = unreadIds.map(Number).filter((n) => Number.isInteger(n) && n > 0);
+  if (ids.length === 0) return;
+  const { error } = await supabase
+    .from('notifications')
+    .update({ viewed: true })
+    .in('id', ids);
+  if (error) mapSupabaseError('markNotificationsRead', error);
+}
+
+// Training Environments & Lessons
+export async function listTrainingOverview(): Promise<{
+  environments: TrainingEnvironment[];
+  enrollments: Record<string, TrainingEnrollment>;
+}> {
+  const { uid } = await requireUidAndEmail();
+  const [envsRes, enrollRes] = await Promise.all([
+    supabase
+      .from('training_environments')
+      .select('*')
+      .order('updated_at', { ascending: false }),
+    supabase.from('training_enrollments').select('*').eq('uid', uid),
+  ]);
+  if (envsRes.error) mapSupabaseError('listTrainingOverview', envsRes.error);
+
+  const enrollments: Record<string, TrainingEnrollment> = {};
+  for (const row of enrollRes.data || []) {
+    const mapped = mapTrainingEnrollmentRow(row);
+    enrollments[mapped.envId] = mapped;
+  }
+
+  return {
+    environments: (envsRes.data || []).map(mapTrainingEnvRow),
+    enrollments,
   };
 }
 
-export function subscribeConversationMessages(
-  conversationId: string,
-  onData: (messages: DirectMessage[]) => void
-): Unsubscribe {
-  const q = query(
-    collection(db, 'conversations', conversationId, 'messages'),
-    where('conversationId', '==', conversationId),
-    limit(100)
-  );
-  return onSnapshot(
-    q,
-    (snap) => {
-      const list = snap.docs
-        .map((d) => ({
-          id: d.id,
-          conversationId: String(d.data().conversationId || conversationId),
-          fromUid: String(d.data().fromUid || ''),
-          toUid: String(d.data().toUid || ''),
-          text: String(d.data().text || ''),
-          viewed: Boolean(d.data().viewed),
-          createdAt: toUnixSec(d.data().createdAt),
-        }))
-        .sort((a, b) => a.createdAt - b.createdAt);
-      onData(list);
-    },
-    (err) => handleFirestoreError(err, OperationType.LIST, `conversations/${conversationId}/messages`)
-  );
-}
+export async function fetchTrainingWorkspace(envId: string): Promise<{
+  env: TrainingEnvironment;
+  lessons: TrainingLesson[];
+  enrollment: TrainingEnrollment | null;
+} | null> {
+  const { uid } = await requireUidAndEmail();
+  const eid = Number(envId);
+  if (!Number.isInteger(eid) || eid <= 0) return null;
 
-export async function sendDirectMessage(fromUid: string, toUid: string, text: string): Promise<void> {
-  const cleanText = sanitizeStr(text, LIMITS.MESSAGE_TEXT_MAX);
-  if (!cleanText || fromUid === toUid) return;
+  const [envRes, lessonsRes, enrollRes] = await Promise.all([
+    supabase.from('training_environments').select('*').eq('id', eid).maybeSingle(),
+    supabase
+      .from('training_lessons')
+      .select('*')
+      .eq('env_id', eid)
+      .order('order_index', { ascending: true }),
+    supabase
+      .from('training_enrollments')
+      .select('*')
+      .eq('env_id', eid)
+      .eq('uid', uid)
+      .maybeSingle(),
+  ]);
 
-  const [participantA, participantB] = fromUid < toUid ? [fromUid, toUid] : [toUid, fromUid];
-  const conversationId = `${participantA}_${participantB}`;
-  const convRef = doc(db, 'conversations', conversationId);
-  const msgRef = doc(collection(db, 'conversations', conversationId, 'messages'));
+  if (envRes.error) mapSupabaseError('fetchTrainingWorkspace', envRes.error);
+  if (!envRes.data) return null;
 
-  try {
-    const convSnap = await getDoc(convRef);
-    const batch = writeBatch(db);
-    const preview = cleanText.slice(0, 500);
-
-    if (convSnap.exists()) {
-      const existing = convSnap.data();
-      batch.update(convRef, {
-        lastMessage: preview,
-        lastSenderUid: fromUid,
-        unreadByA: participantA === toUid ? Number(existing.unreadByA || 0) + 1 : 0,
-        unreadByB: participantB === toUid ? Number(existing.unreadByB || 0) + 1 : 0,
-        updatedAt: serverTimestamp(),
-      });
-    } else {
-      batch.set(convRef, {
-        participantA,
-        participantB,
-        lastMessage: preview,
-        lastSenderUid: fromUid,
-        unreadByA: participantA === toUid ? 1 : 0,
-        unreadByB: participantB === toUid ? 1 : 0,
-        updatedAt: serverTimestamp(),
-      });
-    }
-
-    batch.set(msgRef, {
-      conversationId,
-      fromUid,
-      toUid,
-      text: cleanText,
-      viewed: false,
-      createdAt: serverTimestamp(),
-    });
-
-    await batch.commit();
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `conversations/${conversationId}`);
-  }
-}
-
-export async function markConversationRead(conversationId: string, viewerUid: string): Promise<void> {
-  if (!conversationId || !viewerUid) return;
-  const convRef = doc(db, 'conversations', conversationId);
-  try {
-    const snap = await getDoc(convRef);
-    if (!snap.exists()) return;
-    const d = snap.data();
-    const isA = d.participantA === viewerUid;
-    const currentUnread = isA ? Number(d.unreadByA || 0) : Number(d.unreadByB || 0);
-    if (currentUnread === 0) return;
-
-    await updateDoc(convRef, {
-      [isA ? 'unreadByA' : 'unreadByB']: 0,
-      updatedAt: serverTimestamp(),
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, `conversations/${conversationId}`);
-  }
-}
-
-export function subscribeUserNotifications(
-  uid: string,
-  onData: (items: NotificationItem[]) => void
-): Unsubscribe {
-  const q = query(
-    collection(db, 'users', uid, 'notifications'),
-    where('ownerUid', '==', uid),
-    limit(30)
-  );
-  return onSnapshot(
-    q,
-    (snap) => {
-      const list = snap.docs
-        .map((d) => ({
-          id: d.id,
-          ownerUid: String(d.data().ownerUid || uid),
-          actorUid: String(d.data().actorUid || ''),
-          type: d.data().type as NotificationItem['type'],
-          subjectId: String(d.data().subjectId || ''),
-          text: String(d.data().text || ''),
-          url: String(d.data().url || '/home'),
-          viewed: Boolean(d.data().viewed),
-          createdAt: toUnixSec(d.data().createdAt),
-        }))
-        .sort((a, b) => b.createdAt - a.createdAt);
-      onData(list);
-    },
-    (err) => handleFirestoreError(err, OperationType.LIST, `users/${uid}/notifications`)
-  );
-}
-
-export async function markNotificationsRead(uid: string, unreadIds: string[]): Promise<void> {
-  if (unreadIds.length === 0) return;
-  try {
-    const batch = writeBatch(db);
-    for (const id of unreadIds.slice(0, 30)) {
-      batch.update(doc(db, 'users', uid, 'notifications', id), { viewed: true });
-    }
-    await batch.commit();
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, `users/${uid}/notifications`);
-  }
-}
-
-// =========================================================
-// Training Environments, Lessons & Enrollments
-// =========================================================
-export async function listTrainingEnvironments(viewerUid: string): Promise<TrainingEnvironment[]> {
-  const path = 'trainingEnvironments';
-  try {
-    const pubQ = query(
-      collection(db, 'trainingEnvironments'),
-      where('visibility', '==', 'published'),
-      limit(60)
-    );
-    const ownQ = query(
-      collection(db, 'trainingEnvironments'),
-      where('instructorUid', '==', viewerUid),
-      limit(40)
-    );
-    const [pubSnap, ownSnap] = await Promise.all([getDocs(pubQ), getDocs(ownQ)]);
-    const map = new Map<string, TrainingEnvironment>();
-    for (const d of pubSnap.docs) map.set(d.id, mapTrainingEnvironment(d.data(), d.id));
-    for (const d of ownSnap.docs) map.set(d.id, mapTrainingEnvironment(d.data(), d.id));
-    return Array.from(map.values()).sort((a, b) => b.updatedAt - a.updatedAt);
-  } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, path);
-  }
-}
-
-export async function fetchTrainingEnvironmentById(envId: string): Promise<TrainingEnvironment | null> {
-  const path = `trainingEnvironments/${envId}`;
-  try {
-    const snap = await getDoc(doc(db, 'trainingEnvironments', envId));
-    if (!snap.exists()) return null;
-    return mapTrainingEnvironment(snap.data(), snap.id);
-  } catch (error) {
-    handleFirestoreError(error, OperationType.GET, path);
-  }
+  return {
+    env: mapTrainingEnvRow(envRes.data),
+    lessons: (lessonsRes.data || []).map(mapTrainingLessonRow),
+    enrollment: enrollRes.data ? mapTrainingEnrollmentRow(enrollRes.data) : null,
+  };
 }
 
 export async function createTrainingEnvironment(params: {
-  instructorUid: string;
   title: string;
   summary: string;
   category: TrainingCategory;
@@ -1767,38 +1739,37 @@ export async function createTrainingEnvironment(params: {
   estimatedMinutes: number;
   visibility: 'published' | 'draft';
 }): Promise<string> {
+  const { uid } = await requireUidAndEmail();
   const title = sanitizeStr(params.title, LIMITS.TRAINING_TITLE_MAX);
   if (title.length < LIMITS.TRAINING_TITLE_MIN) {
-    throw new Error('O título do ambiente de ensino deve ter pelo menos 3 caracteres.');
+    throw new Error('O título do treinamento deve ter pelo menos 3 caracteres.');
   }
-
-  const envRef = doc(collection(db, 'trainingEnvironments'));
-  try {
-    await setDoc(envRef, {
-      instructorUid: params.instructorUid,
+  const { data, error } = await supabase
+    .from('training_environments')
+    .insert({
+      instructor_uid: uid,
       title,
       summary: sanitizeStr(params.summary, LIMITS.TRAINING_SUMMARY_MAX),
       category: params.category,
       difficulty: params.difficulty,
-      coverUrl: sanitizeStr(params.coverUrl || DEFAULT_COVER, LIMITS.URL_MAX) || DEFAULT_COVER,
-      estimatedMinutes: Math.max(5, Math.min(10000, Math.floor(params.estimatedMinutes || 60))),
-      visibility: params.visibility,
-      lessonsCount: 0,
-      studentsCount: 0,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-    await awardXpEvent({
-      uid: params.instructorUid,
-      action: 'course_create',
-      points: 50,
-      label: `Ambiente de ensino criado: ${title}`,
-      refId: envRef.id,
-    });
-    return envRef.id;
-  } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, `trainingEnvironments/${envRef.id}`);
-  }
+      cover_url: sanitizeStr(params.coverUrl || '', LIMITS.URL_MAX),
+      estimated_minutes: Math.max(5, Math.min(2000, Number(params.estimatedMinutes) || 60)),
+      visibility: params.visibility === 'draft' ? 'draft' : 'published',
+    })
+    .select('id')
+    .single();
+  if (error) mapSupabaseError('createTrainingEnvironment', error);
+
+  const envId = String(data.id);
+  await supabase.rpc('award_xp', {
+    p_target_uid: uid,
+    p_action: 'course_create',
+    p_points: 50,
+    p_label: `Criou ambiente: ${title}`,
+    p_ref_id: envId,
+  });
+
+  return envId;
 }
 
 export async function updateTrainingEnvironment(
@@ -1815,112 +1786,89 @@ export async function updateTrainingEnvironment(
 ): Promise<void> {
   const title = sanitizeStr(params.title, LIMITS.TRAINING_TITLE_MAX);
   if (title.length < LIMITS.TRAINING_TITLE_MIN) {
-    throw new Error('O título do ambiente deve ter pelo menos 3 caracteres.');
+    throw new Error('O título do treinamento deve ter pelo menos 3 caracteres.');
   }
-  try {
-    await updateDoc(doc(db, 'trainingEnvironments', envId), {
+  const { error } = await supabase
+    .from('training_environments')
+    .update({
       title,
       summary: sanitizeStr(params.summary, LIMITS.TRAINING_SUMMARY_MAX),
       category: params.category,
       difficulty: params.difficulty,
-      coverUrl: sanitizeStr(params.coverUrl || DEFAULT_COVER, LIMITS.URL_MAX) || DEFAULT_COVER,
-      estimatedMinutes: Math.max(5, Math.min(10000, Math.floor(params.estimatedMinutes || 60))),
-      visibility: params.visibility,
-      updatedAt: serverTimestamp(),
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, `trainingEnvironments/${envId}`);
-  }
+      cover_url: sanitizeStr(params.coverUrl, LIMITS.URL_MAX),
+      estimated_minutes: Math.max(5, Math.min(2000, Number(params.estimatedMinutes) || 60)),
+      visibility: params.visibility === 'draft' ? 'draft' : 'published',
+      updated_at: new Date().toISOString(),
+    })
+    .eq('id', Number(envId));
+  if (error) mapSupabaseError('updateTrainingEnvironment', error);
 }
 
 export async function deleteTrainingEnvironment(envId: string): Promise<void> {
-  try {
-    await deleteDoc(doc(db, 'trainingEnvironments', envId));
-  } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, `trainingEnvironments/${envId}`);
-  }
+  const { error } = await supabase
+    .from('training_environments')
+    .delete()
+    .eq('id', Number(envId));
+  if (error) mapSupabaseError('deleteTrainingEnvironment', error);
 }
 
-export async function listTrainingLessons(envId: string): Promise<TrainingLesson[]> {
-  const path = `trainingEnvironments/${envId}/lessons`;
-  try {
-    const q = query(
-      collection(db, 'trainingEnvironments', envId, 'lessons'),
-      where('envId', '==', envId),
-      limit(100)
-    );
-    const snap = await getDocs(q);
-    return snap.docs
-      .map((d) => mapTrainingLesson(d.data(), d.id))
-      .sort((a, b) => a.orderIndex - b.orderIndex || a.createdAt - b.createdAt);
-  } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, path);
+export async function createTrainingLesson(
+  envId: string,
+  params: {
+    orderIndex: number;
+    moduleName: string;
+    title: string;
+    lessonType: LessonType;
+    content: string;
+    codeLab?: string;
+    resourceUrl?: string;
+    imageUrl?: string;
+    challengePrompt?: string;
+    challengeAnswer?: string;
+    xpReward?: number;
   }
-}
-
-export async function createTrainingLesson(params: {
-  envId: string;
-  instructorUid: string;
-  orderIndex: number;
-  moduleName: string;
-  title: string;
-  lessonType: LessonType;
-  content: string;
-  codeLab?: string;
-  resourceUrl?: string;
-  imageUrl?: string;
-  challengePrompt?: string;
-  challengeAnswer?: string;
-  xpReward?: number;
-}): Promise<string> {
+): Promise<string> {
+  const { uid } = await requireUidAndEmail();
   const title = sanitizeStr(params.title, LIMITS.LESSON_TITLE_MAX);
   const content = sanitizeStr(params.content, LIMITS.LESSON_CONTENT_MAX);
-  if (title.length < 2 || !content) {
-    throw new Error('Título e conteúdo didático da aula são obrigatórios.');
+  if (!title || !content) {
+    throw new Error('Informe o título e o conteúdo da aula.');
   }
-
-  const lessonRef = doc(collection(db, 'trainingEnvironments', params.envId, 'lessons'));
-  const envRef = doc(db, 'trainingEnvironments', params.envId);
-
-  try {
-    const batch = writeBatch(db);
-    batch.set(lessonRef, {
-      envId: params.envId,
-      instructorUid: params.instructorUid,
-      orderIndex: Math.max(1, Math.min(500, Math.floor(params.orderIndex || 1))),
-      moduleName: sanitizeStr(params.moduleName || 'Módulo 1', LIMITS.LESSON_MODULE_MAX) || 'Módulo 1',
+  const { data, error } = await supabase
+    .from('training_lessons')
+    .insert({
+      env_id: Number(envId),
+      instructor_uid: uid,
+      order_index: Math.max(1, Number(params.orderIndex) || 1),
+      module_name: sanitizeStr(params.moduleName || 'Módulo 1', LIMITS.LESSON_MODULE_MAX),
       title,
-      lessonType: params.lessonType,
+      lesson_type: params.lessonType,
       content,
-      codeLab: sanitizeStr(params.codeLab || '', LIMITS.LESSON_CODE_MAX),
-      resourceUrl: sanitizeStr(params.resourceUrl || '', LIMITS.URL_MAX),
-      imageUrl: sanitizeStr(params.imageUrl || '', LIMITS.URL_MAX),
-      challengePrompt: sanitizeStr(params.challengePrompt || '', LIMITS.CHALLENGE_PROMPT_MAX),
-      challengeAnswer: sanitizeStr(params.challengeAnswer || '', LIMITS.CHALLENGE_ANSWER_MAX),
-      xpReward: Math.max(10, Math.min(100, Math.floor(params.xpReward || 25))),
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-    batch.update(envRef, {
-      lessonsCount: increment(1),
-      updatedAt: serverTimestamp(),
-    });
-    await batch.commit();
-    await awardXpEvent({
-      uid: params.instructorUid,
-      action: 'lesson_create',
-      points: 25,
-      label: `Aula publicada: ${title}`,
-      refId: `${params.envId}_${lessonRef.id}`,
-    });
-    return lessonRef.id;
-  } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, `trainingEnvironments/${params.envId}/lessons`);
-  }
+      code_lab: sanitizeStr(params.codeLab || '', LIMITS.LESSON_CODE_MAX),
+      resource_url: sanitizeStr(params.resourceUrl || '', LIMITS.URL_MAX),
+      image_url: sanitizeStr(params.imageUrl || '', LIMITS.URL_MAX),
+      challenge_prompt: sanitizeStr(params.challengePrompt || '', LIMITS.CHALLENGE_PROMPT_MAX),
+      challenge_answer: sanitizeStr(params.challengeAnswer || '', LIMITS.CHALLENGE_ANSWER_MAX),
+      xp_reward: Math.max(10, Math.min(500, Number(params.xpReward) || 25)),
+    })
+    .select('id')
+    .single();
+  if (error) mapSupabaseError('createTrainingLesson', error);
+
+  const lessonId = String(data.id);
+  await supabase.rpc('award_xp', {
+    p_target_uid: uid,
+    p_action: 'lesson_create',
+    p_points: 25,
+    p_label: `Publicou aula: ${title}`,
+    p_ref_id: lessonId,
+  });
+
+  return lessonId;
 }
 
 export async function updateTrainingLesson(
-  envId: string,
+  _envId: string,
   lessonId: string,
   params: {
     orderIndex: number;
@@ -1936,197 +1884,644 @@ export async function updateTrainingLesson(
     xpReward: number;
   }
 ): Promise<void> {
-  const title = sanitizeStr(params.title, LIMITS.LESSON_TITLE_MAX);
-  const content = sanitizeStr(params.content, LIMITS.LESSON_CONTENT_MAX);
-  if (title.length < 2 || !content) {
-    throw new Error('Título e conteúdo da aula são obrigatórios.');
-  }
+  const { error } = await supabase
+    .from('training_lessons')
+    .update({
+      order_index: Math.max(1, Number(params.orderIndex) || 1),
+      module_name: sanitizeStr(params.moduleName || 'Módulo 1', LIMITS.LESSON_MODULE_MAX),
+      title: sanitizeStr(params.title, LIMITS.LESSON_TITLE_MAX),
+      lesson_type: params.lessonType,
+      content: sanitizeStr(params.content, LIMITS.LESSON_CONTENT_MAX),
+      code_lab: sanitizeStr(params.codeLab, LIMITS.LESSON_CODE_MAX),
+      resource_url: sanitizeStr(params.resourceUrl, LIMITS.URL_MAX),
+      image_url: sanitizeStr(params.imageUrl, LIMITS.URL_MAX),
+      challenge_prompt: sanitizeStr(params.challengePrompt, LIMITS.CHALLENGE_PROMPT_MAX),
+      challenge_answer: sanitizeStr(params.challengeAnswer, LIMITS.CHALLENGE_ANSWER_MAX),
+      xp_reward: Math.max(10, Math.min(500, Number(params.xpReward) || 25)),
+      updated_at: new Date().toISOString(),
+    })
+    .eq('id', Number(lessonId));
+  if (error) mapSupabaseError('updateTrainingLesson', error);
+}
 
-  try {
-    await updateDoc(doc(db, 'trainingEnvironments', envId, 'lessons', lessonId), {
-      orderIndex: Math.max(1, Math.min(500, Math.floor(params.orderIndex || 1))),
-      moduleName: sanitizeStr(params.moduleName || 'Módulo 1', LIMITS.LESSON_MODULE_MAX) || 'Módulo 1',
-      title,
-      lessonType: params.lessonType,
-      content,
-      codeLab: sanitizeStr(params.codeLab || '', LIMITS.LESSON_CODE_MAX),
-      resourceUrl: sanitizeStr(params.resourceUrl || '', LIMITS.URL_MAX),
-      imageUrl: sanitizeStr(params.imageUrl || '', LIMITS.URL_MAX),
-      challengePrompt: sanitizeStr(params.challengePrompt || '', LIMITS.CHALLENGE_PROMPT_MAX),
-      challengeAnswer: sanitizeStr(params.challengeAnswer || '', LIMITS.CHALLENGE_ANSWER_MAX),
-      xpReward: Math.max(10, Math.min(100, Math.floor(params.xpReward || 25))),
-      updatedAt: serverTimestamp(),
+export async function deleteTrainingLesson(_envId: string, lessonId: string): Promise<void> {
+  const { error } = await supabase
+    .from('training_lessons')
+    .delete()
+    .eq('id', Number(lessonId));
+  if (error) mapSupabaseError('deleteTrainingLesson', error);
+}
+
+export async function enrollInTraining(envId: string): Promise<void> {
+  const { uid } = await requireUidAndEmail();
+  const eid = Number(envId);
+  const { error } = await supabase
+    .from('training_enrollments')
+    .upsert({ env_id: eid, uid }, { onConflict: 'env_id,uid' });
+  if (error) mapSupabaseError('enrollInTraining', error);
+
+  const [me, envRes] = await Promise.all([
+    fetchUserProfile(uid),
+    supabase.from('training_environments').select('instructor_uid, title').eq('id', eid).maybeSingle(),
+  ]);
+
+  if (envRes.data && envRes.data.instructor_uid !== uid) {
+    await supabase.from('notifications').insert({
+      owner_uid: envRes.data.instructor_uid,
+      actor_uid: uid,
+      type: 'training:enroll',
+      subject_id: String(eid),
+      text: `${me?.fullname || 'Um aluno'} iniciou o treinamento ${envRes.data.title}.`,
+      url: `/training/${eid}`,
     });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, `trainingEnvironments/${envId}/lessons/${lessonId}`);
   }
 }
 
-export async function deleteTrainingLesson(envId: string, lessonId: string): Promise<void> {
-  const batch = writeBatch(db);
-  batch.delete(doc(db, 'trainingEnvironments', envId, 'lessons', lessonId));
-  batch.update(doc(db, 'trainingEnvironments', envId), {
-    lessonsCount: increment(-1),
-    updatedAt: serverTimestamp(),
+export async function completeTrainingLesson(
+  envId: string,
+  lessonId: string
+): Promise<{ earnedXp: number; completedCourseNow: boolean }> {
+  const { data, error } = await supabase.rpc('complete_training_lesson_rpc', {
+    p_env_id: Number(envId),
+    p_lesson_id: Number(lessonId),
   });
-  try {
-    await batch.commit();
-  } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, `trainingEnvironments/${envId}/lessons/${lessonId}`);
-  }
+  if (error) mapSupabaseError('completeTrainingLesson', error);
+  const payload = (data || {}) as { earnedXp?: number; completedCourseNow?: boolean };
+  return {
+    earnedXp: Number(payload.earnedXp) || 0,
+    completedCourseNow: Boolean(payload.completedCourseNow),
+  };
 }
 
-export async function fetchTrainingEnrollment(envId: string, uid: string): Promise<TrainingEnrollment | null> {
-  const path = `trainingEnvironments/${envId}/enrollments/${uid}`;
-  try {
-    const snap = await getDoc(doc(db, 'trainingEnvironments', envId, 'enrollments', uid));
-    if (!snap.exists()) return null;
-    return mapTrainingEnrollment(snap.data(), envId, uid);
-  } catch (error) {
-    handleFirestoreError(error, OperationType.GET, path);
-  }
+// Admin & Advanced Moderation
+function isMissingModerationSchemaError(err: { code?: string; message?: string } | null): boolean {
+  if (!err) return false;
+  const code = err.code || '';
+  const msg = err.message || '';
+  return (
+    code === 'PGRST205' ||
+    code === '42P01' ||
+    code === '42703' ||
+    code === 'PGRST202' ||
+    msg.includes('Could not find the table') ||
+    msg.includes('Could not find the function') ||
+    msg.includes('does not exist')
+  );
 }
 
-export async function enrollInTraining(envId: string, uid: string): Promise<void> {
-  const enrollRef = doc(db, 'trainingEnvironments', envId, 'enrollments', uid);
-  const envRef = doc(db, 'trainingEnvironments', envId);
+async function logAdminActionBestEffort(
+  action: string,
+  targetType: string,
+  targetId: string,
+  targetLabel: string,
+  reason: string
+): Promise<void> {
   try {
-    const existing = await getDoc(enrollRef);
-    if (existing.exists()) return;
-
-    const batch = writeBatch(db);
-    batch.set(enrollRef, {
-      envId,
-      uid,
-      completedLessonIds: [],
-      completedCount: 0,
-      progressPct: 0,
-      isCompleted: false,
-      enrolledAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
+    await supabase.rpc('admin_log_moderation_rpc', {
+      p_action: action,
+      p_target_type: targetType,
+      p_target_id: targetId,
+      p_target_label: targetLabel,
+      p_reason: reason,
     });
-    batch.update(envRef, {
-      studentsCount: increment(1),
-      updatedAt: serverTimestamp(),
-    });
-    await batch.commit();
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `trainingEnvironments/${envId}/enrollments/${uid}`);
+  } catch {
+    // Non-blocking audit log if optional SQL hasn't been executed yet
   }
 }
 
-export async function completeTrainingLesson(params: {
-  envId: string;
-  lesson: TrainingLesson;
-  totalLessons: number;
-  uid: string;
-}): Promise<{ earnedXp: number; completedCourseNow: boolean }> {
-  const enrollRef = doc(db, 'trainingEnvironments', params.envId, 'enrollments', params.uid);
-  const userRef = doc(db, 'users', params.uid);
-
-  try {
-    const [enrollSnap, userSnap] = await Promise.all([getDoc(enrollRef), getDoc(userRef)]);
-    if (!enrollSnap.exists()) {
-      throw new Error('Matricule-se no treinamento antes de concluir aulas.');
-    }
-
-    const current = mapTrainingEnrollment(enrollSnap.data(), params.envId, params.uid);
-    if (current.completedLessonIds.includes(params.lesson.id)) {
-      return { earnedXp: 0, completedCourseNow: false };
-    }
-
-    const nextIds = [...current.completedLessonIds, params.lesson.id].slice(0, 100);
-    const completedCount = nextIds.length;
-    const total = Math.max(1, params.totalLessons);
-    const progressPct = Math.min(100, Math.round((completedCount / total) * 100));
-    const isCompleted = completedCount >= total;
-    const completedCourseNow = !current.isCompleted && isCompleted;
-
-    const lessonEventId = `lesson_complete_${params.envId}_${params.lesson.id}`.slice(0, 240);
-    const lessonEventRef = doc(db, 'users', params.uid, 'xpEvents', lessonEventId);
-    const lessonEventSnap = await getDoc(lessonEventRef);
-
-    const prevXp = Math.max(0, Number(userSnap.data()?.xp || 0));
-    let totalEarned = 0;
-
-    const batch = writeBatch(db);
-    batch.update(enrollRef, {
-      completedLessonIds: nextIds,
-      completedCount,
-      progressPct,
-      isCompleted,
-      updatedAt: serverTimestamp(),
-    });
-
-    if (!lessonEventSnap.exists()) {
-      const reward = Math.max(10, Math.min(100, params.lesson.xpReward));
-      totalEarned += reward;
-      batch.set(lessonEventRef, {
-        uid: params.uid,
-        action: 'lesson_complete',
-        points: reward,
-        label: `Aula concluída: ${params.lesson.title}`,
-        refId: `${params.envId}_${params.lesson.id}`,
-        createdAt: serverTimestamp(),
-      });
-    }
-
-    if (completedCourseNow) {
-      const courseEventId = `course_complete_${params.envId}`.slice(0, 240);
-      const courseEventRef = doc(db, 'users', params.uid, 'xpEvents', courseEventId);
-      const courseEventSnap = await getDoc(courseEventRef);
-      if (!courseEventSnap.exists()) {
-        const courseBonus = 50;
-        totalEarned += courseBonus;
-        batch.set(courseEventRef, {
-          uid: params.uid,
-          action: 'course_complete',
-          points: courseBonus,
-          label: 'Treinamento completo finalizado (100%)',
-          refId: params.envId,
-          createdAt: serverTimestamp(),
-        });
-      }
-    }
-
-    if (totalEarned > 0) {
-      batch.update(userRef, {
-        xp: prevXp + totalEarned,
-        lastActivity: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    }
-
-    await batch.commit();
-    return { earnedXp: totalEarned, completedCourseNow };
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `trainingEnvironments/${params.envId}/enrollments/${params.uid}`);
-  }
+function toDayKeyLocal(unixSeconds: number): string {
+  if (!unixSeconds) return '';
+  const d = new Date(unixSeconds * 1000);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
 }
 
-export async function fetchAdminDashboardStats(): Promise<{
-  usersCount: number;
-  postsCount: number;
-  groupsCount: number;
-  trainingCount: number;
-  usersList: UserProfile[];
-}> {
-  try {
-    const [usersAgg, postsAgg, groupsAgg, trainingAgg, usersList] = await Promise.all([
-      getCountFromServer(query(collection(db, 'users'), where('visibility', '==', 'public'))),
-      getCountFromServer(query(collection(db, 'posts'), where('access', '==', 2))),
-      getCountFromServer(collection(db, 'groups')),
-      getCountFromServer(collection(db, 'trainingEnvironments')),
-      listPublicUsers(100),
-    ]);
+export async function fetchAdminDashboardStats(): Promise<AdminDashboardData> {
+  const { uid } = await requireUidAndEmail();
+
+  const [
+    usersRes,
+    postsRes,
+    commentsRes,
+    reactionsCntRes,
+    groupsRes,
+    trainingRes,
+    lessonsCntRes,
+    enrollmentsRes,
+    settingsRes,
+    logsRes,
+  ] = await Promise.all([
+    supabase
+      .from('users')
+      .select('*', { count: 'exact' })
+      .order('xp', { ascending: false })
+      .limit(250),
+    supabase
+      .from('posts')
+      .select('*', { count: 'exact' })
+      .order('created_at', { ascending: false })
+      .limit(200),
+    supabase
+      .from('post_comments')
+      .select('*', { count: 'exact' })
+      .order('created_at', { ascending: false })
+      .limit(120),
+    supabase.from('post_reactions').select('id', { count: 'exact', head: true }),
+    supabase
+      .from('groups')
+      .select('*', { count: 'exact' })
+      .order('created_at', { ascending: false })
+      .limit(150),
+    supabase
+      .from('training_environments')
+      .select('*', { count: 'exact' })
+      .order('updated_at', { ascending: false })
+      .limit(150),
+    supabase.from('training_lessons').select('id', { count: 'exact', head: true }),
+    supabase.from('training_enrollments').select('id, is_completed', { count: 'exact' }).limit(500),
+    supabase.from('site_settings').select('owner_email').eq('id', 'main').maybeSingle(),
+    supabase
+      .from('moderation_logs')
+      .select('*')
+      .order('created_at', { ascending: false })
+      .limit(80),
+  ]);
+
+  if (usersRes.error) mapSupabaseError('fetchAdminDashboardStats.users', usersRes.error);
+  if (postsRes.error) mapSupabaseError('fetchAdminDashboardStats.posts', postsRes.error);
+
+  const userRows = (usersRes.data || []) as UserRow[];
+  const hasSuspensionCols =
+    userRows.length === 0 || ('is_suspended' in userRows[0] && 'moderation_note' in userRows[0]);
+  const schemaUpgradeRequired = Boolean(logsRes.error && isMissingModerationSchemaError(logsRes.error)) || !hasSuspensionCols;
+
+  const usersList: AdminUserRecord[] = userRows.map((row) => ({
+    ...mapUserRow(row),
+    email: String(row.email || ''),
+    isAdmin: Boolean(row.is_admin || String(row.email || '').toLowerCase() === ADMIN_EMAIL),
+    isSuspended: Boolean(row.is_suspended),
+    moderationNote: String(row.moderation_note || ''),
+  }));
+
+  const usersByUid = new Map<string, UserProfile>(usersList.map((u) => [u.uid, u]));
+
+  const postRows = (postsRes.data || []) as Record<string, unknown>[];
+  const recentPosts = await enrichPostRows(postRows.slice(0, 60), uid);
+
+  const commentRows = (commentsRes.data || []) as Record<string, unknown>[];
+  const missingCommentAuthorUids = Array.from(
+    new Set(
+      commentRows
+        .map((c) => String(c.author_uid))
+        .filter((au) => !usersByUid.has(au))
+    )
+  );
+  if (missingCommentAuthorUids.length > 0) {
+    const extraUsers = await fetchUsersMap(missingCommentAuthorUids);
+    extraUsers.forEach((u, key) => usersByUid.set(key, u));
+  }
+
+  const postPreviewMap = new Map<string, string>(
+    postRows.map((p) => [
+      String(p.id),
+      String(p.text || p.code_snippet || 'Publicação sem texto').slice(0, 90),
+    ])
+  );
+
+  const recentComments: AdminModerationComment[] = commentRows.slice(0, 80).map((c) => {
+    const authorUid = String(c.author_uid);
+    const postId = String(c.post_id);
     return {
-      usersCount: usersAgg.data().count,
-      postsCount: postsAgg.data().count,
-      groupsCount: groupsAgg.data().count,
-      trainingCount: trainingAgg.data().count,
-      usersList,
+      id: String(c.id),
+      postId,
+      authorUid,
+      author: usersByUid.get(authorUid) || fallbackProfile(authorUid),
+      text: String(c.text || ''),
+      postPreview: postPreviewMap.get(postId) || `Publicação #${postId}`,
+      createdAt: toUnixSec(c.created_at as string),
     };
-  } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, 'admin_stats');
+  });
+
+  const groupsList = (groupsRes.data || []).map((g) => mapGroupRow(g as Record<string, unknown>));
+  const trainingList = (trainingRes.data || []).map((t) =>
+    mapTrainingEnvRow(t as Record<string, unknown>)
+  );
+
+  const rawLogs = logsRes.error ? [] : (logsRes.data || []) as Record<string, unknown>[];
+  const missingLogActorUids = Array.from(
+    new Set(rawLogs.map((l) => String(l.actor_uid)).filter((au) => !usersByUid.has(au)))
+  );
+  if (missingLogActorUids.length > 0) {
+    const extraActors = await fetchUsersMap(missingLogActorUids);
+    extraActors.forEach((u, key) => usersByUid.set(key, u));
+  }
+
+  const moderationLogs: AdminModerationLog[] = rawLogs.map((l) => {
+    const actorUid = String(l.actor_uid || '');
+    return {
+      id: String(l.id),
+      actorUid,
+      actor: usersByUid.get(actorUid) || fallbackProfile(actorUid),
+      action: String(l.action || ''),
+      targetType: String(l.target_type || ''),
+      targetId: String(l.target_id || ''),
+      targetLabel: String(l.target_label || ''),
+      reason: String(l.reason || ''),
+      createdAt: toUnixSec(l.created_at as string),
+    };
+  });
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const cutoff24h = nowSec - 86400;
+  const cutoff7d = nowSec - 7 * 86400;
+  const cutoff30d = nowSec - 30 * 86400;
+
+  let active24hCount = 0;
+  let active7dCount = 0;
+  let onlineNowCount = 0;
+  let newUsers7dCount = 0;
+  let newUsers30dCount = 0;
+  let adminsCount = 0;
+  let suspendedCount = 0;
+  let totalXpDistributed = 0;
+
+  const rankCounts = new Map<string, number>();
+  for (const r of MILITARY_RANKS) {
+    rankCounts.set(r.id, 0);
+  }
+
+  for (const u of usersList) {
+    if (u.lastActivity >= nowSec - ONLINE_WINDOW_SECONDS) onlineNowCount += 1;
+    if (u.lastActivity >= cutoff24h) active24hCount += 1;
+    if (u.lastActivity >= cutoff7d) active7dCount += 1;
+    if (u.createdAt >= cutoff7d) newUsers7dCount += 1;
+    if (u.createdAt >= cutoff30d) newUsers30dCount += 1;
+    if (u.isAdmin) adminsCount += 1;
+    if (u.isSuspended) suspendedCount += 1;
+    totalXpDistributed += u.xp;
+    const rank = getRankInfo(u.xp).current;
+    rankCounts.set(rank.id, (rankCounts.get(rank.id) || 0) + 1);
+  }
+
+  const rankDistribution: AdminRankBreakdownItem[] = MILITARY_RANKS.map((r) => ({
+    rankId: r.id,
+    title: r.title,
+    accentColor: r.accentColor,
+    count: rankCounts.get(r.id) || 0,
+  }));
+
+  const postCatMap = new Map<string, number>();
+  let publicPostsCount = 0;
+  let groupPostsCount = 0;
+  for (const p of postRows) {
+    if (p.wall_type === 'group') groupPostsCount += 1;
+    else publicPostsCount += 1;
+    const cat = String(p.category || 'Geral');
+    postCatMap.set(cat, (postCatMap.get(cat) || 0) + 1);
+  }
+  const postsByCategory: AdminCategoryBreakdownItem[] = Array.from(postCatMap.entries())
+    .map(([category, count]) => ({ category, count }))
+    .sort((a, b) => b.count - a.count);
+
+  const trainCatMap = new Map<string, number>();
+  let publishedTrainingCount = 0;
+  let draftTrainingCount = 0;
+  for (const t of trainingList) {
+    if (t.visibility === 'draft') draftTrainingCount += 1;
+    else publishedTrainingCount += 1;
+    trainCatMap.set(t.category, (trainCatMap.get(t.category) || 0) + 1);
+  }
+  const trainingByCategory: AdminCategoryBreakdownItem[] = Array.from(trainCatMap.entries())
+    .map(([category, count]) => ({ category, count }))
+    .sort((a, b) => b.count - a.count);
+
+  let publicGroupsCount = 0;
+  let privateGroupsCount = 0;
+  for (const g of groupsList) {
+    if (g.privacy === 2) publicGroupsCount += 1;
+    else privateGroupsCount += 1;
+  }
+
+  const enrollmentsRows = (enrollmentsRes.data || []) as Array<{ is_completed?: boolean }>;
+  const completedEnrollmentsCount = enrollmentsRows.filter((e) => Boolean(e.is_completed)).length;
+
+  // Build 7-day real activity series (local calendar days)
+  const dayBuckets: AdminDailySeriesItem[] = [];
+  const dayIndexMap = new Map<string, number>();
+  const nowDate = new Date();
+  for (let offset = 6; offset >= 0; offset -= 1) {
+    const d = new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate() - offset);
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    const dateKey = `${y}-${m}-${day}`;
+    const label = d.toLocaleDateString('pt-BR', { day: '2-digit', month: '2-digit' });
+    dayIndexMap.set(dateKey, dayBuckets.length);
+    dayBuckets.push({ dateKey, label, newUsers: 0, newPosts: 0, newComments: 0 });
+  }
+
+  for (const u of usersList) {
+    const idx = dayIndexMap.get(toDayKeyLocal(u.createdAt));
+    if (idx !== undefined) dayBuckets[idx].newUsers += 1;
+  }
+  for (const p of postRows) {
+    const idx = dayIndexMap.get(toDayKeyLocal(toUnixSec(p.created_at as string)));
+    if (idx !== undefined) dayBuckets[idx].newPosts += 1;
+  }
+  for (const c of commentRows) {
+    const idx = dayIndexMap.get(toDayKeyLocal(toUnixSec(c.created_at as string)));
+    if (idx !== undefined) dayBuckets[idx].newComments += 1;
+  }
+
+  return {
+    stats: {
+      usersCount: usersRes.count ?? usersList.length,
+      active24hCount,
+      active7dCount,
+      onlineNowCount,
+      newUsers7dCount,
+      newUsers30dCount,
+      adminsCount,
+      suspendedCount,
+      postsCount: postsRes.count ?? postRows.length,
+      publicPostsCount,
+      groupPostsCount,
+      commentsCount: commentsRes.count ?? commentRows.length,
+      reactionsCount: reactionsCntRes.count ?? 0,
+      groupsCount: groupsRes.count ?? groupsList.length,
+      publicGroupsCount,
+      privateGroupsCount,
+      trainingCount: trainingRes.count ?? trainingList.length,
+      publishedTrainingCount,
+      draftTrainingCount,
+      lessonsCount: lessonsCntRes.count ?? 0,
+      enrollmentsCount: enrollmentsRes.count ?? enrollmentsRows.length,
+      completedEnrollmentsCount,
+      totalXpDistributed,
+    },
+    ownerEmail: String(settingsRes.data?.owner_email || ADMIN_EMAIL),
+    schemaUpgradeRequired,
+    usersList,
+    recentPosts,
+    recentComments,
+    groupsList,
+    trainingList,
+    moderationLogs,
+    dailySeries: dayBuckets,
+    postsByCategory,
+    trainingByCategory,
+    rankDistribution,
+  };
+}
+
+export async function saveAdminSettings(siteName: string, ownerEmail: string): Promise<void> {
+  const cleanName = sanitizeStr(siteName, LIMITS.SITE_NAME_MAX);
+  const cleanEmail = sanitizeStr(ownerEmail, 180);
+  if (!cleanName || !cleanEmail) {
+    throw new Error('Informe o nome da rede e o e-mail do administrador.');
+  }
+  const { error } = await supabase.from('site_settings').upsert({
+    id: 'main',
+    site_name: cleanName,
+    language: 'pt-BR',
+    site_version: '1.0',
+    owner_email: cleanEmail,
+    updated_at: new Date().toISOString(),
+  });
+  if (error) mapSupabaseError('saveAdminSettings', error);
+  await logAdminActionBestEffort(
+    'update_settings',
+    'platform',
+    'main',
+    cleanName,
+    `E-mail administrativo: ${cleanEmail}`
+  );
+}
+
+export async function adminGrantXp(
+  targetUid: string,
+  points: number,
+  reason: string
+): Promise<void> {
+  const cleanReason = sanitizeStr(reason, 160);
+  const { error: adjError } = await supabase.rpc('admin_adjust_xp_rpc', {
+    p_target_uid: targetUid,
+    p_points: points,
+    p_reason: cleanReason,
+  });
+
+  if (!adjError) return;
+
+  if (points > 0 && isMissingModerationSchemaError(adjError)) {
+    const { error } = await supabase.rpc('admin_grant_xp_rpc', {
+      p_target_uid: targetUid,
+      p_points: points,
+      p_reason: cleanReason,
+    });
+    if (error) mapSupabaseError('adminGrantXp', error);
+    return;
+  }
+
+  if (isMissingModerationSchemaError(adjError)) {
+    throw new Error(
+      'Execute o script SQL atualizado (supabase/schema.sql) no Supabase SQL Editor para habilitar dedução de XP e auditoria.'
+    );
+  }
+  mapSupabaseError('adminGrantXp', adjError);
+}
+
+export async function adminSetUserAdmin(targetUid: string, isAdmin: boolean): Promise<void> {
+  const { error } = await supabase.rpc('admin_set_user_admin_rpc', {
+    p_target_uid: targetUid,
+    p_is_admin: isAdmin,
+  });
+  if (!error) return;
+  if (isMissingModerationSchemaError(error)) {
+    const { error: updErr } = await supabase
+      .from('users')
+      .update({ is_admin: isAdmin, updated_at: new Date().toISOString() })
+      .eq('uid', targetUid);
+    if (updErr) mapSupabaseError('adminSetUserAdmin.fallback', updErr);
+    return;
+  }
+  mapSupabaseError('adminSetUserAdmin', error);
+}
+
+export async function adminSetUserSuspended(
+  targetUid: string,
+  suspended: boolean,
+  reason: string
+): Promise<void> {
+  const cleanReason = sanitizeStr(reason, 240);
+  const { error } = await supabase.rpc('admin_set_user_suspended_rpc', {
+    p_target_uid: targetUid,
+    p_suspended: suspended,
+    p_reason: cleanReason,
+  });
+  if (!error) return;
+  if (isMissingModerationSchemaError(error)) {
+    throw new Error(
+      'Para suspender ou reativar contas, execute o script SQL atualizado (supabase/schema.sql) no Supabase SQL Editor.'
+    );
+  }
+  mapSupabaseError('adminSetUserSuspended', error);
+}
+
+export async function adminFetchUserXpHistory(targetUid: string): Promise<XpEvent[]> {
+  const { data, error } = await supabase
+    .from('xp_events')
+    .select('*')
+    .eq('uid', targetUid)
+    .order('created_at', { ascending: false })
+    .limit(40);
+  if (error) mapSupabaseError('adminFetchUserXpHistory', error);
+  return (data || []).map((row) => ({
+    id: String(row.id),
+    uid: String(row.uid),
+    action: (row.action as XpAction) || 'admin_award',
+    points: Number(row.points) || 0,
+    label: String(row.label || ''),
+    refId: String(row.ref_id || ''),
+    createdAt: toUnixSec(row.created_at as string),
+  }));
+}
+
+export async function adminDeletePost(
+  postId: string,
+  targetLabel: string,
+  reason: string
+): Promise<void> {
+  await deleteWallPost(postId);
+  await logAdminActionBestEffort(
+    'delete_post',
+    'post',
+    postId,
+    targetLabel,
+    sanitizeStr(reason, 240) || 'Publicação removida pela moderação'
+  );
+}
+
+export async function adminDeleteComment(
+  postId: string,
+  commentId: string,
+  targetLabel: string,
+  reason: string
+): Promise<void> {
+  await deletePostComment(postId, commentId);
+  await logAdminActionBestEffort(
+    'delete_comment',
+    'comment',
+    commentId,
+    targetLabel,
+    sanitizeStr(reason, 240) || 'Comentário removido pela moderação'
+  );
+}
+
+export async function adminUpdateGroupModeration(
+  groupId: string,
+  params: {
+    title: string;
+    privacy: PrivacyLevel;
+    whoCanMessage: GroupMessagePolicy;
+  }
+): Promise<void> {
+  const gid = Number(groupId);
+  const { error } = await supabase
+    .from('groups')
+    .update({
+      privacy: params.privacy === 2 ? 2 : 3,
+      who_can_message: params.whoCanMessage === 'admins' ? 'admins' : 'all',
+      updated_at: new Date().toISOString(),
+    })
+    .eq('id', gid);
+  if (error) mapSupabaseError('adminUpdateGroupModeration', error);
+  await logAdminActionBestEffort(
+    'update_group',
+    'group',
+    groupId,
+    params.title,
+    `Privacidade: ${params.privacy === 2 ? 'Pública' : 'Privada'} · Chat: ${params.whoCanMessage === 'admins' ? 'Apenas Admins' : 'Todos'}`
+  );
+}
+
+export async function adminDeleteGroup(
+  groupId: string,
+  title: string,
+  reason: string
+): Promise<void> {
+  const { error } = await supabase.from('groups').delete().eq('id', Number(groupId));
+  if (error) {
+    if (error.code === '42501') {
+      throw new Error(
+        'Sem permissão RLS para excluir comunidades. Execute o script SQL atualizado (supabase/schema.sql) no Supabase SQL Editor.'
+      );
+    }
+    mapSupabaseError('adminDeleteGroup', error);
+  }
+  await logAdminActionBestEffort(
+    'delete_group',
+    'group',
+    groupId,
+    title,
+    sanitizeStr(reason, 240) || 'Comunidade removida pela moderação'
+  );
+}
+
+export async function adminSetTrainingVisibility(
+  envId: string,
+  visibility: 'published' | 'draft',
+  title: string
+): Promise<void> {
+  const { error } = await supabase
+    .from('training_environments')
+    .update({
+      visibility,
+      updated_at: new Date().toISOString(),
+    })
+    .eq('id', Number(envId));
+  if (error) mapSupabaseError('adminSetTrainingVisibility', error);
+  await logAdminActionBestEffort(
+    'toggle_training_visibility',
+    'training',
+    envId,
+    title,
+    visibility === 'published' ? 'Ambiente publicado pela moderação' : 'Ambiente movido para rascunho pela moderação'
+  );
+}
+
+export async function adminDeleteTrainingEnvironment(
+  envId: string,
+  title: string,
+  reason: string
+): Promise<void> {
+  await deleteTrainingEnvironment(envId);
+  await logAdminActionBestEffort(
+    'delete_training',
+    'training',
+    envId,
+    title,
+    sanitizeStr(reason, 240) || 'Ambiente removido pela moderação'
+  );
+}
+
+export async function awardLabMissionXp(
+  missionIndex: number,
+  missionTitle: string
+): Promise<boolean> {
+  try {
+    const { uid } = await requireUidAndEmail();
+    const { data, error } = await supabase.rpc('award_xp', {
+      p_target_uid: uid,
+      p_action: 'lab_mission',
+      p_points: 25,
+      p_label: sanitizeStr(`Laboratório · Missão ${missionIndex + 1}: ${missionTitle}`, 120),
+      p_ref_id: `lab_${missionIndex}`,
+    });
+    if (error) return false;
+    return Boolean(data);
+  } catch {
+    return false;
   }
 }

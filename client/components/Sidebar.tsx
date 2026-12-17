@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
-import { useFirebase } from '../context/FirebaseContext';
+import { useAuth } from '../context/AuthContext';
 import { RankBadge, UserAvatar } from './UserIdentity';
 
 interface SidebarProps {
@@ -16,7 +16,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
 }) => {
   const location = useLocation();
   const navigate = useNavigate();
-  const { profile, sidebarGroups, groupInvites } = useFirebase();
+  const { profile, sidebarGroups, groupInvites } = useAuth();
   const [searchTerm, setSearchTerm] = useState('');
 
   if (!profile) return null;
@@ -106,6 +106,24 @@ export const Sidebar: React.FC<SidebarProps> = ({
         >
           <i className="fa fa-graduation-cap" />
           <span>Academia & Treinos</span>
+        </Link>
+        <Link
+          to="/lab"
+          className={`sx-sidebar-link ${currentPath === '/lab' ? 'active' : ''}`}
+          onClick={onCloseMobile}
+        >
+          <i className="fa fa-terminal" />
+          <span>Laboratório</span>
+        </Link>
+        <Link
+          to="/lab/vulnerabilidades"
+          className={`sx-sidebar-link ${
+            currentPath === '/lab/vulnerabilidades' ? 'active' : ''
+          }`}
+          onClick={onCloseMobile}
+        >
+          <i className="fa fa-magnifying-glass" />
+          <span>Pesquisar Vulnerab.</span>
         </Link>
         <Link
           to="/ranks"

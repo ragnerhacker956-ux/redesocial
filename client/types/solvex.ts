@@ -2,6 +2,8 @@ export type Gender = 'male' | 'female' | 'other';
 
 export type PrivacyLevel = 2 | 3;
 
+export type GroupMessagePolicy = 'all' | 'admins';
+
 export type ReactionType = 'like' | 'love' | 'haha' | 'wow' | 'sad' | 'angry';
 
 export type PostCategory =
@@ -51,6 +53,9 @@ export interface UserProfile {
   coverUrl: string;
   visibility: 'public';
   xp: number;
+  isAdmin?: boolean;
+  isSuspended?: boolean;
+  moderationNote?: string;
   lastActivity: number;
   createdAt: number;
   updatedAt: number;
@@ -95,6 +100,7 @@ export interface WallPost {
 export interface PostComment {
   id: string;
   postId: string;
+  parentCommentId?: string | null;
   authorUid: string;
   text: string;
   createdAt: number;
@@ -109,6 +115,9 @@ export interface PostReaction {
 
 export interface EnrichedComment extends PostComment {
   author: UserProfile;
+  reactionCounts: Partial<Record<ReactionType, number>>;
+  viewerReaction: ReactionType | null;
+  totalReactions: number;
 }
 
 export interface EnrichedPost {
@@ -137,8 +146,10 @@ export interface Group {
   title: string;
   description: string;
   privacy: PrivacyLevel;
+  whoCanMessage: GroupMessagePolicy;
   coverUrl: string;
   membersCount: number;
+  isMember?: boolean;
   createdAt: number;
   updatedAt: number;
 }
@@ -146,7 +157,7 @@ export interface Group {
 export interface GroupMember {
   groupId: string;
   uid: string;
-  role: 'owner' | 'member';
+  role: 'owner' | 'admin' | 'member';
   joinedAt: number;
 }
 
@@ -156,6 +167,39 @@ export interface GroupInviteItem {
   invitedUid: string;
   invitedByUid: string;
   createdAt: number;
+}
+
+export interface GroupMessage {
+  id: string;
+  groupId: string;
+  authorUid: string;
+  text: string;
+  createdAt: number;
+}
+
+export interface GroupPoll {
+  id: string;
+  groupId: string;
+  creatorUid: string;
+  question: string;
+  options: string[];
+  counts: number[];
+  totalVotes: number;
+  viewerVote: number | null;
+  isClosed: boolean;
+  createdAt: number;
+}
+
+export interface GroupWorkspaceData {
+  group: Group;
+  viewerRole: 'owner' | 'admin' | 'member' | null;
+  isMember: boolean;
+  isGroupAdmin: boolean;
+  members: GroupMember[];
+  pendingInviteUids: string[];
+  posts: EnrichedPost[];
+  messages: GroupMessage[];
+  polls: GroupPoll[];
 }
 
 export interface Conversation {
@@ -248,4 +292,95 @@ export interface SiteSettings {
   siteName: string;
   language: 'pt-BR';
   siteVersion: string;
+}
+
+export interface AdminUserRecord extends UserProfile {
+  email: string;
+  isAdmin: boolean;
+  isSuspended: boolean;
+  moderationNote: string;
+}
+
+export interface AdminDailySeriesItem {
+  dateKey: string;
+  label: string;
+  newUsers: number;
+  newPosts: number;
+  newComments: number;
+}
+
+export interface AdminCategoryBreakdownItem {
+  category: string;
+  count: number;
+}
+
+export interface AdminRankBreakdownItem {
+  rankId: string;
+  title: string;
+  accentColor: string;
+  count: number;
+}
+
+export interface AdminModerationComment {
+  id: string;
+  postId: string;
+  authorUid: string;
+  author: UserProfile;
+  text: string;
+  postPreview: string;
+  createdAt: number;
+}
+
+export interface AdminModerationLog {
+  id: string;
+  actorUid: string;
+  actor: UserProfile;
+  action: string;
+  targetType: string;
+  targetId: string;
+  targetLabel: string;
+  reason: string;
+  createdAt: number;
+}
+
+export interface AdminOverviewStats {
+  usersCount: number;
+  active24hCount: number;
+  active7dCount: number;
+  onlineNowCount: number;
+  newUsers7dCount: number;
+  newUsers30dCount: number;
+  adminsCount: number;
+  suspendedCount: number;
+  postsCount: number;
+  publicPostsCount: number;
+  groupPostsCount: number;
+  commentsCount: number;
+  reactionsCount: number;
+  groupsCount: number;
+  publicGroupsCount: number;
+  privateGroupsCount: number;
+  trainingCount: number;
+  publishedTrainingCount: number;
+  draftTrainingCount: number;
+  lessonsCount: number;
+  enrollmentsCount: number;
+  completedEnrollmentsCount: number;
+  totalXpDistributed: number;
+}
+
+export interface AdminDashboardData {
+  stats: AdminOverviewStats;
+  ownerEmail: string;
+  schemaUpgradeRequired: boolean;
+  usersList: AdminUserRecord[];
+  recentPosts: EnrichedPost[];
+  recentComments: AdminModerationComment[];
+  groupsList: Group[];
+  trainingList: TrainingEnvironment[];
+  moderationLogs: AdminModerationLog[];
+  dailySeries: AdminDailySeriesItem[];
+  postsByCategory: AdminCategoryBreakdownItem[];
+  trainingByCategory: AdminCategoryBreakdownItem[];
+  rankDistribution: AdminRankBreakdownItem[];
 }

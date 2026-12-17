@@ -1,11 +1,12 @@
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import express, { type NextFunction, type Request, type Response } from 'express';
-import multer from 'multer';
-import { verifyFirebaseIdToken } from './src/verifyFirebaseToken.js';
+import dotenv from 'dotenv';
+import express, { type Request, type Response } from 'express';
+
+dotenv.config();
 
 const app = express();
+app.set('trust proxy', 1);
 const PORT = Number(process.env.PORT) || 3000;
 const HOST = '0.0.0.0';
 const isProd = process.env.NODE_ENV === 'production';
@@ -13,107 +14,92 @@ const isProd = process.env.NODE_ENV === 'production';
 const uploadsDir = path.join(process.cwd(), 'uploads');
 fs.mkdirSync(uploadsDir, { recursive: true });
 
-const upload = multer({
-  storage: multer.memoryStorage(),
-  limits: { fileSize: 10 * 1024 * 1024 },
-});
-
-function detectImageExtension(buf: Buffer): string | null {
-  if (buf.length < 12) return null;
-  // PNG
-  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
-    return 'png';
-  }
-  // JPEG
-  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
-    return 'jpg';
-  }
-  // GIF
-  if (buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x38) {
-    return 'gif';
-  }
-  // WEBP
-  if (
-    buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
-    buf.subarray(8, 12).toString('ascii') === 'WEBP'
-  ) {
-    return 'webp';
-  }
-  return null;
-}
-
-app.use(express.json());
-app.use(express.static(path.join(process.cwd(), 'public')));
-app.use('/uploads', express.static(uploadsDir));
+app.use(
+  express.static(path.join(process.cwd(), 'public'), {
+    maxAge: '7d',
+    etag: true,
+    setHeaders: (res, filePath) => {
+      if (filePath.endsWith('.css') || filePath.endsWith('.html')) {
+        res.setHeader('Cache-Control', 'no-cache, must-revalidate');
+      }
+    },
+  })
+);
+app.use(
+  '/uploads',
+  express.static(uploadsDir, {
+    maxAge: '30d',
+    immutable: true,
+    etag: true,
+  })
+);
 
 app.get('/api/health', (_req: Request, res: Response) => {
   res.json({ ok: true, siteName: 'Solvex Cybersecurity', version: '1.0' });
 });
 
-app.post('/api/upload', upload.single('file'), async (req: Request, res: Response) => {
-  try {
-    const authHeader = req.headers.authorization || '';
-    const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-    if (!token) {
-      res.status(401).json({ error: 'Autenticação obrigatória para enviar arquivos.' });
-      return;
-    }
-
-    const user = await verifyFirebaseIdToken(token);
-    if (!user.emailVerified) {
-      res.status(403).json({ error: 'E-mail verificado obrigatório para enviar arquivos.' });
-      return;
-    }
-
-    if (!req.file) {
-      res.status(400).json({ error: 'Nenhum arquivo de imagem enviado.' });
-      return;
-    }
-
-    const ext = detectImageExtension(req.file.buffer);
-    if (!ext) {
-      res.status(400).json({ error: 'Formato inválido. Utilize apenas PNG, JPG, GIF ou WEBP.' });
-      return;
-    }
-
-    const filename = `${crypto.randomUUID()}.${ext}`;
-    const destPath = path.join(uploadsDir, filename);
-    fs.writeFileSync(destPath, req.file.buffer);
-    res.json({ url: `/uploads/${filename}` });
-  } catch (error) {
-    const msg = error instanceof Error ? error.message : 'Erro ao processar envio.';
-    res.status(401).json({ error: msg });
-  }
-});
-
-app.all('/api/{*splat}', (_req: Request, res: Response) => {
-  res.status(404).json({ error: 'Rota da API não encontrada.' });
-});
-
-app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
-  if (err instanceof multer.MulterError) {
-    if (err.code === 'LIMIT_FILE_SIZE') {
-      res.status(413).json({ error: 'A imagem excede o limite máximo de 10 MB.' });
-      return;
-    }
-    res.status(400).json({ error: `Erro no envio do arquivo: ${err.message}` });
-    return;
-  }
-  const msg = err instanceof Error ? err.message : 'Erro interno do servidor.';
-  res.status(500).json({ error: msg });
-});
-
 async function startServer() {
   if (!isProd) {
+    app.get('/@vite/client', (_req: Request, res: Response) => {
+      res.setHeader('Cache-Control', 'no-store');
+      res.type('application/javascript').send(`
+const sheetsMap = new Map();
+export function updateStyle(id, content) {
+  let style = sheetsMap.get(id);
+  if (!style) {
+    style = document.createElement('style');
+    style.setAttribute('type', 'text/css');
+    style.setAttribute('data-vite-dev-id', id);
+    style.textContent = content;
+    document.head.appendChild(style);
+    sheetsMap.set(id, style);
+  } else if (style.textContent !== content) {
+    style.textContent = content;
+  }
+}
+export function removeStyle(id) {
+  const style = sheetsMap.get(id);
+  if (style) {
+    document.head.removeChild(style);
+    sheetsMap.delete(id);
+  }
+}
+export function createHotContext() {
+  return {
+    accept() {},
+    dispose() {},
+    prune() {},
+    invalidate() {},
+    on() {},
+    off() {},
+    send() {},
+    data: {},
+  };
+}
+export function injectQuery(url) { return url; }
+export class ErrorOverlay {}
+`);
+    });
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true, hmr: false },
+      server: { middlewareMode: true, hmr: false, ws: false },
       appType: 'spa',
     });
     app.use(vite.middlewares);
   } else {
     const distClientDir = path.join(process.cwd(), 'dist', 'client');
-    app.use(express.static(distClientDir));
+    app.use(
+      '/assets',
+      express.static(path.join(distClientDir, 'assets'), {
+        maxAge: '365d',
+        immutable: true,
+      })
+    );
+    app.use(
+      express.static(distClientDir, {
+        maxAge: '7d',
+      })
+    );
     app.get('/{*splat}', (_req: Request, res: Response) => {
       res.sendFile(path.join(distClientDir, 'index.html'));
     });

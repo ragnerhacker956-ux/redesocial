@@ -2,13 +2,13 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { UserAvatar, RankBadge } from '../components/UserIdentity';
 import { WallPostCard } from '../components/WallPostCard';
-import { useFirebase } from '../context/FirebaseContext';
-import { enrichWallPosts, listFeedPosts, listMyGroups, listPublicUsers } from '../lib/solvexApi';
+import { useAuth } from '../context/AuthContext';
+import { listFeedPosts, listMyAndPublicGroups, listPublicUsers } from '../lib/solvexApi';
 import { formatReadableError } from '../lib/validation';
 import type { EnrichedPost, Group, UserProfile } from '../types/solvex';
 
 export const SearchPage: React.FC = () => {
-  const { profile } = useFirebase();
+  const { profile } = useAuth();
   const [searchParams, setSearchParams] = useSearchParams();
   const qParam = searchParams.get('q') || '';
   const typeParam = searchParams.get('type') || 'users';
@@ -25,15 +25,14 @@ export const SearchPage: React.FC = () => {
     setLoading(true);
     setError(null);
     try {
-      const [allUsers, myGroups, rawPosts] = await Promise.all([
+      const [allUsers, groupsRes, enrichedPosts] = await Promise.all([
         listPublicUsers(100),
-        listMyGroups(profile.uid),
-        listFeedPosts(profile.uid),
+        listMyAndPublicGroups(),
+        listFeedPosts(),
       ]);
-      const enriched = await enrichWallPosts(rawPosts, profile.uid);
       setUsers(allUsers);
-      setGroups(myGroups);
-      setPosts(enriched);
+      setGroups(groupsRes.groups);
+      setPosts(enrichedPosts);
     } catch (err) {
       setError(formatReadableError(err));
     } finally {

@@ -2,13 +2,14 @@ import React from 'react';
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { Layout } from './components/Layout';
-import { FirebaseProvider, useFirebase } from './context/FirebaseContext';
+import { AuthProvider, useAuth } from './context/AuthContext';
 import { AdministratorPage } from './pages/AdministratorPage';
 import { FriendsPage } from './pages/FriendsPage';
 import { GroupProfilePage } from './pages/GroupProfilePage';
 import { GroupsAddPage } from './pages/GroupsAddPage';
 import { GroupsAllPage } from './pages/GroupsAllPage';
 import { HomePage } from './pages/HomePage';
+import { LabPage } from './pages/LabPage';
 import { LandingPage } from './pages/LandingPage';
 import { LoginPage } from './pages/LoginPage';
 import { MessagesPage } from './pages/MessagesPage';
@@ -24,7 +25,16 @@ import { TrainingHubPage } from './pages/TrainingHubPage';
 import { TrainingWorkspacePage } from './pages/TrainingWorkspacePage';
 
 const AppRoutes: React.FC = () => {
-  const { authReady, firebaseUser, profile, needsOnboarding } = useFirebase();
+  const {
+    authReady,
+    isAuthenticated,
+    supabaseUser,
+    profile,
+    needsOnboarding,
+    sessionError,
+    refreshProfile,
+    logout,
+  } = useAuth();
 
   if (!authReady) {
     return (
@@ -34,8 +44,81 @@ const AppRoutes: React.FC = () => {
     );
   }
 
+  if (supabaseUser && !profile && sessionError) {
+    return (
+      <Layout>
+        <div className="container-xl py-5">
+          <div className="sx-card mx-auto" style={{ maxWidth: 540 }}>
+            <div className="sx-card-header text-danger">
+              <i className="fa fa-triangle-exclamation me-2" />
+              Não foi possível carregar seu perfil
+            </div>
+            <div className="sx-card-body">
+              <p className="small text-secondary mb-3">{sessionError}</p>
+              <div className="d-flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  onClick={() => refreshProfile().catch(() => undefined)}
+                >
+                  Tentar Novamente
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => logout().catch(() => undefined)}
+                >
+                  Sair da Conta
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </Layout>
+    );
+  }
+
+  if (profile?.isSuspended && !profile?.isAdmin) {
+    return (
+      <Layout>
+        <div className="container-xl py-5">
+          <div className="sx-card mx-auto" style={{ maxWidth: 560 }}>
+            <div className="sx-card-header text-danger">
+              <i className="fa fa-ban me-2" />
+              Conta Temporariamente Suspensa
+            </div>
+            <div className="sx-card-body">
+              <p className="small text-secondary mb-2">
+                O acesso desta conta foi suspenso pela moderação da plataforma.
+              </p>
+              {profile.moderationNote && (
+                <div
+                  className="p-3 rounded-3 small mb-3"
+                  style={{
+                    backgroundColor: '#0d1118',
+                    border: '1px solid rgba(220,38,38,0.35)',
+                    color: '#fca5a5',
+                  }}
+                >
+                  <strong>Motivo registrado:</strong> {profile.moderationNote}
+                </div>
+              )}
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => logout().catch(() => undefined)}
+              >
+                Sair da Conta
+              </button>
+            </div>
+          </div>
+        </div>
+      </Layout>
+    );
+  }
+
   const requireMember = (el: React.ReactElement) => {
-    if (!firebaseUser) return <Navigate to="/login" replace />;
+    if (!isAuthenticated) return <Navigate to="/login" replace />;
     if (needsOnboarding) return <Navigate to="/onboarding" replace />;
     return el;
   };
@@ -46,7 +129,7 @@ const AppRoutes: React.FC = () => {
         <Route
           path="/"
           element={
-            firebaseUser ? (
+            isAuthenticated ? (
               <Navigate to={needsOnboarding ? '/onboarding' : '/home'} replace />
             ) : (
               <LandingPage />
@@ -56,18 +139,28 @@ const AppRoutes: React.FC = () => {
         <Route
           path="/login"
           element={
-            firebaseUser ? (
+            isAuthenticated ? (
               <Navigate to={needsOnboarding ? '/onboarding' : '/home'} replace />
             ) : (
-              <LoginPage />
+              <LoginPage initialMode="login" />
+            )
+          }
+        />
+        <Route
+          path="/register"
+          element={
+            isAuthenticated ? (
+              <Navigate to={needsOnboarding ? '/onboarding' : '/home'} replace />
+            ) : (
+              <LoginPage initialMode="register" />
             )
           }
         />
         <Route
           path="/onboarding"
           element={
-            !firebaseUser ? (
-              <Navigate to="/login" replace />
+            !supabaseUser ? (
+              <Navigate to={isAuthenticated ? '/home' : '/login'} replace />
             ) : profile ? (
               <Navigate to="/home" replace />
             ) : (
@@ -91,9 +184,14 @@ const AppRoutes: React.FC = () => {
         <Route path="/post/view/:id" element={requireMember(<PostViewPage />)} />
         <Route path="/training" element={requireMember(<TrainingHubPage />)} />
         <Route path="/training/:id" element={requireMember(<TrainingWorkspacePage />)} />
+        <Route path="/lab" element={requireMember(<LabPage />)} />
+        <Route
+          path="/lab/vulnerabilidades"
+          element={requireMember(<LabPage initialTab="sandbox" />)}
+        />
         <Route path="/ranks" element={requireMember(<RanksPage />)} />
         <Route path="/administrator" element={requireMember(<AdministratorPage />)} />
-        <Route path="*" element={<Navigate to={firebaseUser ? '/home' : '/'} replace />} />
+        <Route path="*" element={<Navigate to={isAuthenticated ? '/home' : '/'} replace />} />
       </Routes>
     </Layout>
   );
@@ -102,11 +200,11 @@ const AppRoutes: React.FC = () => {
 export const App: React.FC = () => {
   return (
     <ErrorBoundary>
-      <FirebaseProvider>
+      <AuthProvider>
         <BrowserRouter>
           <AppRoutes />
         </BrowserRouter>
-      </FirebaseProvider>
+      </AuthProvider>
     </ErrorBoundary>
   );
 };

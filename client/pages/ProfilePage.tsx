@@ -3,13 +3,11 @@ import { Link, useParams } from 'react-router-dom';
 import { RankBadge, RankProgressCard, UserAvatar } from '../components/UserIdentity';
 import { WallComposer } from '../components/WallComposer';
 import { WallPostCard } from '../components/WallPostCard';
-import { useFirebase } from '../context/FirebaseContext';
+import { useAuth } from '../context/AuthContext';
 import {
   acceptFriendRequest,
-  enrichWallPosts,
+  fetchFriendRequests,
   fetchFriendsUids,
-  fetchIncomingFriendRequests,
-  fetchOutgoingFriendRequests,
   fetchUserByUsername,
   fetchUserXpEvents,
   fetchUsersMap,
@@ -25,7 +23,7 @@ import type { EnrichedPost, Gender, UserProfile, XpEvent } from '../types/solvex
 
 export const ProfilePage: React.FC = () => {
   const { username = '', subpage = 'timeline' } = useParams();
-  const { profile: viewer, privateInfo, refreshProfile, refreshSidebarData } = useFirebase();
+  const { profile: viewer, privateInfo, refreshProfile, refreshSidebarData } = useAuth();
 
   const [profileUser, setProfileUser] = useState<UserProfile | null>(null);
   const [posts, setPosts] = useState<EnrichedPost[]>([]);
@@ -46,6 +44,7 @@ export const ProfilePage: React.FC = () => {
   const [editBirthdate, setEditBirthdate] = useState('');
   const [editBio, setEditBio] = useState('');
   const [savingEdit, setSavingEdit] = useState(false);
+  const [busyConnection, setBusyConnection] = useState(false);
 
   const loadProfile = useCallback(async () => {
     if (!viewer) return;
@@ -60,25 +59,23 @@ export const ProfilePage: React.FC = () => {
       }
       setProfileUser(target);
 
-      const [viewerFriendUids, targetFriendUids, incomingReqs, outgoingReqs] = await Promise.all([
+      const [viewerFriendUids, targetFriendUids, reqData] = await Promise.all([
         fetchFriendsUids(viewer.uid),
         fetchFriendsUids(target.uid),
-        fetchIncomingFriendRequests(viewer.uid),
-        fetchOutgoingFriendRequests(viewer.uid),
+        fetchFriendRequests(),
       ]);
 
       const friendFlag = viewerFriendUids.includes(target.uid);
       setIsFriend(friendFlag);
-      setRequestSent(outgoingReqs.some((r) => r.toUid === target.uid));
-      setRequestReceived(incomingReqs.some((r) => r.fromUid === target.uid));
+      setRequestSent(reqData.outgoing.some((r) => r.toUid === target.uid));
+      setRequestReceived(reqData.incoming.some((r) => r.fromUid === target.uid));
 
-      const [rawPosts, friendsMap, xpHistory] = await Promise.all([
-        listProfilePosts(target.uid, viewer.uid, friendFlag),
+      const [enriched, friendsMap, xpHistory] = await Promise.all([
+        listProfilePosts(target.uid),
         fetchUsersMap(targetFriendUids),
         target.uid === viewer.uid ? fetchUserXpEvents(target.uid) : Promise.resolve([]),
       ]);
 
-      const enriched = await enrichWallPosts(rawPosts, viewer.uid);
       setPosts(enriched);
       setProfileFriends(Array.from(friendsMap.values()));
       setXpEvents(xpHistory);
@@ -88,7 +85,6 @@ export const ProfilePage: React.FC = () => {
         setEditLast(target.lastName);
         setEditSpecialty(target.specialty);
         setEditGender(target.gender);
-        setEditBirthdate(privateInfo?.birthdate || '');
         setEditBio(target.bio);
       }
     } catch (err) {
@@ -96,11 +92,17 @@ export const ProfilePage: React.FC = () => {
     } finally {
       setLoading(false);
     }
-  }, [username, viewer, privateInfo]);
+  }, [username, viewer]);
 
   useEffect(() => {
     loadProfile();
   }, [loadProfile]);
+
+  useEffect(() => {
+    if (viewer && profileUser?.uid === viewer.uid) {
+      setEditBirthdate(privateInfo?.birthdate || '');
+    }
+  }, [viewer, profileUser?.uid, privateInfo?.birthdate]);
 
   if (!viewer) return null;
 
@@ -137,10 +139,26 @@ export const ProfilePage: React.FC = () => {
     setError(null);
     try {
       const url = await uploadImageFile(file);
-      await updateProfileImage(viewer.uid, field, url);
+      await updateProfileImage(field, url);
       await Promise.all([refreshProfile(), loadProfile()]);
     } catch (err) {
       setError(formatReadableError(err));
+    }
+  };
+
+  const runConnectionAction = async (fn: () => Promise<void>, refreshSidebar = true) => {
+    if (busyConnection) return;
+    setBusyConnection(true);
+    setError(null);
+    try {
+      await fn();
+      await (refreshSidebar
+        ? Promise.all([loadProfile(), refreshSidebarData()])
+        : loadProfile());
+    } catch (err) {
+      setError(formatReadableError(err));
+    } finally {
+      setBusyConnection(false);
     }
   };
 
@@ -151,14 +169,13 @@ export const ProfilePage: React.FC = () => {
     setError(null);
     setSavedBanner(false);
     try {
-      await updateProfileInfo(viewer.uid, {
+      await updateProfileInfo({
         firstName: editFirst,
         lastName: editLast,
         specialty: editSpecialty,
         gender: editGender,
         bio: editBio,
         birthdate: editBirthdate,
-        email: privateInfo?.email || '',
       });
       await Promise.all([refreshProfile(), loadProfile()]);
       setSavedBanner(true);
@@ -177,6 +194,7 @@ export const ProfilePage: React.FC = () => {
         <div className="sx-cover-box">
           <img
             src={profileUser.coverUrl}
+            decoding="async"
             className="w-100 h-100 object-fit-cover"
             alt="Capa do perfil"
           />
@@ -246,10 +264,8 @@ export const ProfilePage: React.FC = () => {
                     <button
                       type="button"
                       className="btn btn-secondary btn-sm"
-                      onClick={async () => {
-                        await removeConnection(viewer.uid, profileUser.uid);
-                        await Promise.all([loadProfile(), refreshSidebarData()]);
-                      }}
+                      disabled={busyConnection}
+                      onClick={() => runConnectionAction(() => removeConnection(profileUser.uid))}
                     >
                       <i className="fa fa-user-xmark me-1" />
                       Desconectar
@@ -258,10 +274,8 @@ export const ProfilePage: React.FC = () => {
                     <button
                       type="button"
                       className="btn btn-secondary btn-sm"
-                      onClick={async () => {
-                        await removeConnection(viewer.uid, profileUser.uid);
-                        await Promise.all([loadProfile(), refreshSidebarData()]);
-                      }}
+                      disabled={busyConnection}
+                      onClick={() => runConnectionAction(() => removeConnection(profileUser.uid))}
                     >
                       <i className="fa fa-clock me-1" />
                       Cancelar Solicitação
@@ -270,10 +284,8 @@ export const ProfilePage: React.FC = () => {
                     <button
                       type="button"
                       className="btn btn-primary btn-sm"
-                      onClick={async () => {
-                        await acceptFriendRequest(profileUser.uid, viewer);
-                        await Promise.all([loadProfile(), refreshSidebarData()]);
-                      }}
+                      disabled={busyConnection}
+                      onClick={() => runConnectionAction(() => acceptFriendRequest(profileUser.uid))}
                     >
                       <i className="fa fa-check me-1" />
                       Aceitar Conexão
@@ -282,10 +294,8 @@ export const ProfilePage: React.FC = () => {
                     <button
                       type="button"
                       className="btn btn-secondary btn-sm"
-                      onClick={async () => {
-                        await sendFriendRequest(viewer, profileUser.uid);
-                        await loadProfile();
-                      }}
+                      disabled={busyConnection}
+                      onClick={() => runConnectionAction(() => sendFriendRequest(profileUser.uid), false)}
                     >
                       <i className="fa fa-user-plus me-1" />
                       Conectar
@@ -379,7 +389,7 @@ export const ProfilePage: React.FC = () => {
                     required
                   />
                 </div>
-                <div className="col-md-6">
+                <div className="col-12 col-md-6">
                   <label className="form-label small text-secondary">Especialidade / Atuação</label>
                   <input
                     type="text"
@@ -389,7 +399,7 @@ export const ProfilePage: React.FC = () => {
                     onChange={(e) => setEditSpecialty(e.target.value)}
                   />
                 </div>
-                <div className="col-md-3">
+                <div className="col-6 col-md-3">
                   <label className="form-label small text-secondary">Gênero</label>
                   <select
                     className="form-select"
@@ -401,7 +411,7 @@ export const ProfilePage: React.FC = () => {
                     <option value="other">Outro</option>
                   </select>
                 </div>
-                <div className="col-md-3">
+                <div className="col-6 col-md-3">
                   <label className="form-label small text-secondary">Nascimento</label>
                   <input
                     type="date"
@@ -525,6 +535,8 @@ export const ProfilePage: React.FC = () => {
                     <Link to={`/post/view/${ph.post.id}`} className="d-block">
                       <img
                         src={ph.post.imageUrl}
+                        loading="lazy"
+                        decoding="async"
                         className="img-fluid w-100 rounded border object-fit-cover"
                         style={{ aspectRatio: '4/3' }}
                         alt="Evidência"
@@ -591,9 +603,12 @@ export const ProfilePage: React.FC = () => {
                         <Link to={`/u/${fr.username}`} className="d-block">
                           <img
                             src={fr.avatarUrl}
+                            loading="lazy"
+                            decoding="async"
                             className="img-fluid rounded object-fit-cover mb-1"
                             style={{ aspectRatio: '1/1' }}
                             alt={fr.fullname}
+                            referrerPolicy="no-referrer"
                           />
                           <div className="small text-truncate text-light" style={{ fontSize: 12 }}>
                             {fr.firstName}

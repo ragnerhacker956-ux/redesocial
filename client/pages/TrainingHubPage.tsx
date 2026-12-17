@@ -1,12 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { RankBadge, UserAvatar } from '../components/UserIdentity';
-import { useFirebase } from '../context/FirebaseContext';
+import { useAuth } from '../context/AuthContext';
 import {
   createTrainingEnvironment,
-  fetchTrainingEnrollment,
   fetchUsersMap,
-  listTrainingEnvironments,
+  listTrainingOverview,
   uploadImageFile,
 } from '../lib/solvexApi';
 import {
@@ -25,7 +24,7 @@ import type {
 
 export const TrainingHubPage: React.FC = () => {
   const navigate = useNavigate();
-  const { profile, refreshProfile } = useFirebase();
+  const { profile, refreshProfile } = useAuth();
 
   const [environments, setEnvironments] = useState<TrainingEnvironment[]>([]);
   const [instructorsMap, setInstructorsMap] = useState<Map<string, UserProfile>>(new Map());
@@ -53,20 +52,12 @@ export const TrainingHubPage: React.FC = () => {
     setLoading(true);
     setError(null);
     try {
-      const list = await listTrainingEnvironments(profile.uid);
+      const { environments: list, enrollments } = await listTrainingOverview();
       const instructorUids = Array.from(new Set(list.map((e) => e.instructorUid)));
-      const [uMap, enrollEntries] = await Promise.all([
-        fetchUsersMap(instructorUids),
-        Promise.all(
-          list.map(async (env) => {
-            const en = await fetchTrainingEnrollment(env.id, profile.uid).catch(() => null);
-            return [env.id, en] as const;
-          })
-        ),
-      ]);
+      const uMap = await fetchUsersMap(instructorUids);
 
       const eMap = new Map<string, TrainingEnrollment>();
-      for (const [envId, en] of enrollEntries) {
+      for (const [envId, en] of Object.entries(enrollments)) {
         if (en) eMap.set(envId, en);
       }
 
@@ -117,7 +108,6 @@ export const TrainingHubPage: React.FC = () => {
         coverUrl = await uploadImageFile(coverFile);
       }
       const envId = await createTrainingEnvironment({
-        instructorUid: profile.uid,
         title,
         summary,
         category,
@@ -384,6 +374,8 @@ export const TrainingHubPage: React.FC = () => {
                       <img
                         src={env.coverUrl}
                         alt={env.title}
+                        loading="lazy"
+                        decoding="async"
                         className="w-100 h-100 object-fit-cover"
                       />
                       <div className="sx-cover-scrim" />

@@ -7,8 +7,8 @@ import type {
 } from '../types/solvex';
 
 export const DEFAULT_AVATAR = '/themes/goblue/images/nopictures/users/larger.jpg';
-export const DEFAULT_COVER = '/themes/goblue/images/background.jpg';
-export const SOLVEX_LOGO = '/assets/aistudio/Log_tipo_futurista_de_ciberseguran_a_Solvex_cd3cc604.png';
+export const DEFAULT_COVER = '/themes/goblue/images/background.webp';
+export const SOLVEX_LOGO = '/assets/aistudio/solvex_logo.webp';
 export const ADMIN_EMAIL = 'biscato310@gmail.com';
 
 export const VALID_CATEGORIES: PostCategory[] = [
@@ -47,10 +47,10 @@ export const LESSON_TYPE_META: Record<LessonType, { label: string; icon: string 
 };
 
 export const REACTION_META: Record<ReactionType, { icon: string; label: string }> = {
-  like: { icon: '👍', label: 'Útil' },
-  love: { icon: '🔥', label: 'Excelente' },
+  like: { icon: '👍', label: 'Curtir' },
+  love: { icon: '🔥', label: 'Top' },
   haha: { icon: '💡', label: 'Insight' },
-  wow: { icon: '😮', label: 'Surpreso' },
+  wow: { icon: '😮', label: 'Uau' },
   sad: { icon: '⚠️', label: 'Alerta' },
   angry: { icon: '🛡️', label: 'Crítico' },
 };
@@ -107,21 +107,88 @@ export function friendlyTime(unixSeconds: number): string {
   return new Date(unixSeconds * 1000).toLocaleDateString('pt-BR');
 }
 
+const SUPABASE_AUTH_ERRORS: Array<{ match: string; message: string }> = [
+  {
+    match: 'invalid login credentials',
+    message: 'E-mail ou senha incorretos. Verifique seus dados e tente novamente.',
+  },
+  {
+    match: 'email not confirmed',
+    message:
+      'Seu e-mail ainda não foi confirmado. Verifique sua caixa de entrada ou spam e clique no link de confirmação.',
+  },
+  {
+    match: 'user already registered',
+    message: 'Este endereço de e-mail já está cadastrado. Tente entrar na sua conta.',
+  },
+  {
+    match: 'already been registered',
+    message: 'Este endereço de e-mail já está cadastrado. Tente entrar na sua conta.',
+  },
+  {
+    match: 'password should be at least',
+    message: 'A senha deve ter pelo menos 6 caracteres.',
+  },
+  {
+    match: 'weak_password',
+    message: 'A senha é muito fraca. Utilize no mínimo 6 caracteres.',
+  },
+  {
+    match: 'invalid format',
+    message: 'Informe um endereço de e-mail válido.',
+  },
+  {
+    match: 'unable to validate email address',
+    message: 'Informe um endereço de e-mail válido.',
+  },
+  {
+    match: 'email rate limit exceeded',
+    message: 'Limite temporário de envio de e-mails atingido. Aguarde alguns minutos e tente novamente.',
+  },
+  {
+    match: 'over_email_send_rate_limit',
+    message: 'Aguarde alguns segundos antes de solicitar outro e-mail.',
+  },
+  {
+    match: 'too many requests',
+    message: 'Muitas tentativas seguidas. Aguarde alguns minutos e tente novamente.',
+  },
+  {
+    match: 'signup_disabled',
+    message: 'O cadastro de novas contas está temporariamente desabilitado.',
+  },
+  {
+    match: 'provider is not enabled',
+    message: 'Este provedor de login ainda não está ativado no painel do Supabase.',
+  },
+  {
+    match: 'failed to fetch',
+    message:
+      'Falha de conexão com o serviço de autenticação. Verifique sua internet e tente novamente.',
+  },
+];
+
 export function formatReadableError(error: unknown): string {
   if (!(error instanceof Error)) return 'Ocorreu um erro inesperado.';
-  try {
-    const parsed = JSON.parse(error.message) as { error?: string };
-    if (parsed?.error) {
-      if (parsed.error.includes('Quota exceeded')) {
-        return 'Cota diária do Firestore excedida. Tente novamente após o reset diário.';
-      }
-      if (parsed.error.includes('Missing or insufficient permissions')) {
-        return 'Acesso restrito ou permissão insuficiente para esta operação.';
-      }
-      return parsed.error;
+
+  const raw = error.message || '';
+  const lower = raw.toLowerCase();
+  const code = (error as Error & { code?: unknown }).code;
+  const codeLower = typeof code === 'string' ? code.toLowerCase() : '';
+
+  for (const item of SUPABASE_AUTH_ERRORS) {
+    if (lower.includes(item.match) || (codeLower && codeLower.includes(item.match))) {
+      return item.message;
     }
+  }
+
+  try {
+    const parsed = JSON.parse(raw) as { error?: string; msg?: string; message?: string };
+    if (parsed?.error) return parsed.error;
+    if (parsed?.msg) return parsed.msg;
+    if (parsed?.message) return parsed.message;
   } catch {
     // non-JSON error
   }
-  return error.message;
+  return raw || 'Ocorreu um erro inesperado.';
 }

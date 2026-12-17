@@ -1,13 +1,13 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
-import { useFirebase } from '../context/FirebaseContext';
+import { useAuth } from '../context/AuthContext';
 import {
   acceptFriendRequest,
-  fetchIncomingFriendRequests,
+  fetchFriendRequests,
   fetchUsersMap,
   markNotificationsRead,
 } from '../lib/solvexApi';
-import { SOLVEX_LOGO } from '../lib/validation';
+import { formatReadableError, SOLVEX_LOGO } from '../lib/validation';
 import { UserAvatar } from './UserIdentity';
 import type { UserProfile } from '../types/solvex';
 
@@ -29,13 +29,14 @@ export const Topbar: React.FC<TopbarProps> = ({ onToggleSidebar }) => {
     pendingRequestsCount,
     refreshSidebarData,
     logout,
-  } = useFirebase();
+  } = useAuth();
 
   const [openBox, setOpenBox] = useState<'friends' | 'messages' | 'notifications' | null>(null);
   const [guestMenuOpen, setGuestMenuOpen] = useState(false);
   const [friendRequesters, setFriendRequesters] = useState<UserProfile[]>([]);
   const [boxActors, setBoxActors] = useState<Map<string, UserProfile>>(new Map());
   const [loadingBox, setLoadingBox] = useState(false);
+  const [boxError, setBoxError] = useState<string | null>(null);
   const popoverRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -67,12 +68,13 @@ export const Topbar: React.FC<TopbarProps> = ({ onToggleSidebar }) => {
 
     setOpenBox(type);
     setLoadingBox(true);
+    setBoxError(null);
     try {
       if (type === 'friends') {
-        const reqs = await fetchIncomingFriendRequests(profile.uid);
-        const usersMap = await fetchUsersMap(reqs.map((r) => r.fromUid));
+        const { incoming } = await fetchFriendRequests();
+        const usersMap = await fetchUsersMap(incoming.map((r) => r.fromUid));
         setFriendRequesters(
-          reqs.map((r) => usersMap.get(r.fromUid)).filter((u): u is UserProfile => Boolean(u))
+          incoming.map((r) => usersMap.get(r.fromUid)).filter((u): u is UserProfile => Boolean(u))
         );
       } else if (type === 'messages') {
         const partnerUids = conversations.map((c) =>
@@ -86,9 +88,12 @@ export const Topbar: React.FC<TopbarProps> = ({ onToggleSidebar }) => {
         setBoxActors(usersMap);
         const unreadIds = notifications.filter((n) => !n.viewed).map((n) => n.id);
         if (unreadIds.length > 0) {
-          await markNotificationsRead(profile.uid, unreadIds);
+          await markNotificationsRead(unreadIds);
+          await refreshSidebarData();
         }
       }
+    } catch (err) {
+      setBoxError(formatReadableError(err));
     } finally {
       setLoadingBox(false);
     }
@@ -96,9 +101,14 @@ export const Topbar: React.FC<TopbarProps> = ({ onToggleSidebar }) => {
 
   const handleAcceptRequest = async (reqUser: UserProfile) => {
     if (!profile) return;
-    await acceptFriendRequest(reqUser.uid, profile);
-    setFriendRequesters((prev) => prev.filter((u) => u.uid !== reqUser.uid));
-    await refreshSidebarData();
+    setBoxError(null);
+    try {
+      await acceptFriendRequest(reqUser.uid);
+      setFriendRequesters((prev) => prev.filter((u) => u.uid !== reqUser.uid));
+      await refreshSidebarData();
+    } catch (err) {
+      setBoxError(formatReadableError(err));
+    }
   };
 
   const currentPath = location.pathname;
@@ -138,6 +148,8 @@ export const Topbar: React.FC<TopbarProps> = ({ onToggleSidebar }) => {
               src={SOLVEX_LOGO}
               alt="Solvex Cybersecurity"
               className="sx-brand-logo"
+              decoding="async"
+              fetchPriority="high"
               referrerPolicy="no-referrer"
             />
           </Link>
@@ -156,16 +168,16 @@ export const Topbar: React.FC<TopbarProps> = ({ onToggleSidebar }) => {
                 Academia
               </Link>
               <Link
+                to="/lab"
+                className={`sx-nav-link ${currentPath.startsWith('/lab') ? 'active' : ''}`}
+              >
+                Laboratório
+              </Link>
+              <Link
                 to="/groups/all"
                 className={`sx-nav-link ${currentPath.startsWith('/group') ? 'active' : ''}`}
               >
                 Comunidades
-              </Link>
-              <Link
-                to="/friends"
-                className={`sx-nav-link ${currentPath === '/friends' ? 'active' : ''}`}
-              >
-                Conexões
               </Link>
               <Link
                 to="/messages/all"
@@ -185,8 +197,11 @@ export const Topbar: React.FC<TopbarProps> = ({ onToggleSidebar }) => {
               <Link to="/site/privacy" className="sx-nav-link">
                 Privacidade
               </Link>
+              <Link to="/register" className="sx-nav-link">
+                Criar Conta
+              </Link>
               <Link to="/login" className="sx-nav-link">
-                Acessar Conta
+                Entrar
               </Link>
             </>
           )}
@@ -286,9 +301,17 @@ export const Topbar: React.FC<TopbarProps> = ({ onToggleSidebar }) => {
               </div>
             </>
           ) : (
-            <Link to="/login" className="btn btn-primary btn-sm px-3 px-sm-4 py-2 text-nowrap">
-              Entrar
-            </Link>
+            <div className="d-flex align-items-center gap-2">
+              <Link
+                to="/register"
+                className="btn btn-secondary btn-sm px-3 py-2 text-nowrap d-none d-sm-inline-flex"
+              >
+                Criar Conta
+              </Link>
+              <Link to="/login" className="btn btn-primary btn-sm px-3 px-sm-4 py-2 text-nowrap">
+                Entrar
+              </Link>
+            </div>
           )}
         </div>
       </header>
@@ -321,12 +344,20 @@ export const Topbar: React.FC<TopbarProps> = ({ onToggleSidebar }) => {
               <span>Privacidade</span>
             </Link>
             <Link
-              to="/login"
+              to="/register"
               className="sx-sidebar-link text-danger fw-semibold"
               onClick={() => setGuestMenuOpen(false)}
             >
+              <i className="fa fa-user-plus" />
+              <span>Criar Conta</span>
+            </Link>
+            <Link
+              to="/login"
+              className="sx-sidebar-link fw-semibold"
+              onClick={() => setGuestMenuOpen(false)}
+            >
               <i className="fa fa-right-to-bracket" />
-              <span>Acessar Conta</span>
+              <span>Entrar</span>
             </Link>
           </div>
         </div>
@@ -356,7 +387,10 @@ export const Topbar: React.FC<TopbarProps> = ({ onToggleSidebar }) => {
               Ver tudo
             </Link>
           </div>
-          <div style={{ maxHeight: 320, overflowY: 'auto' }}>
+          <div style={{ maxHeight: 'min(340px, 65dvh)', overflowY: 'auto' }}>
+            {boxError && (
+              <div className="alert alert-danger py-2 px-3 m-2 small mb-0">{boxError}</div>
+            )}
             {loadingBox ? (
               <div className="text-center py-3 text-secondary small">Carregando...</div>
             ) : openBox === 'friends' ? (
@@ -368,13 +402,13 @@ export const Topbar: React.FC<TopbarProps> = ({ onToggleSidebar }) => {
                 friendRequesters.map((u) => (
                   <div
                     key={u.uid}
-                    className="d-flex align-items-center justify-content-between p-2 border-bottom border-secondary border-opacity-25"
+                    className="d-flex align-items-center justify-content-between gap-2 p-2 border-bottom border-secondary border-opacity-25"
                   >
-                    <div className="d-flex align-items-center gap-2">
+                    <div className="d-flex align-items-center gap-2 min-w-0">
                       <UserAvatar user={u} size={36} />
                       <Link
                         to={`/u/${u.username}`}
-                        className="fw-semibold small text-light"
+                        className="fw-semibold small text-light text-truncate"
                         onClick={() => setOpenBox(null)}
                       >
                         {u.fullname}
@@ -382,7 +416,7 @@ export const Topbar: React.FC<TopbarProps> = ({ onToggleSidebar }) => {
                     </div>
                     <button
                       type="button"
-                      className="btn btn-primary btn-sm"
+                      className="btn btn-primary btn-sm flex-shrink-0"
                       onClick={() => handleAcceptRequest(u)}
                     >
                       Aceitar
@@ -411,8 +445,11 @@ export const Topbar: React.FC<TopbarProps> = ({ onToggleSidebar }) => {
                         src={partner?.avatarUrl || '/themes/goblue/images/nopictures/users/small.jpg'}
                         width={36}
                         height={36}
+                        loading="lazy"
+                        decoding="async"
                         className="rounded object-fit-cover"
                         alt={partner?.fullname || 'Membro'}
+                        referrerPolicy="no-referrer"
                       />
                       <div className="small overflow-hidden">
                         <div className="fw-semibold">{partner?.fullname || 'Membro'}</div>
@@ -442,8 +479,11 @@ export const Topbar: React.FC<TopbarProps> = ({ onToggleSidebar }) => {
                       src={actor?.avatarUrl || '/themes/goblue/images/nopictures/users/small.jpg'}
                       width={36}
                       height={36}
+                      loading="lazy"
+                      decoding="async"
                       className="rounded object-fit-cover"
                       alt={actor?.fullname || 'Membro'}
+                      referrerPolicy="no-referrer"
                     />
                     <div className="small">{n.text}</div>
                   </Link>

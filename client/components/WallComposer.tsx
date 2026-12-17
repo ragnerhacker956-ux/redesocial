@@ -1,6 +1,6 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { UserAvatar } from './UserIdentity';
-import { useFirebase } from '../context/FirebaseContext';
+import { useAuth } from '../context/AuthContext';
 import { createWallPost, uploadImageFile } from '../lib/solvexApi';
 import { formatReadableError, LIMITS, VALID_CATEGORIES } from '../lib/validation';
 import type { PostCategory, PrivacyLevel, UserProfile } from '../types/solvex';
@@ -20,7 +20,7 @@ export const WallComposer: React.FC<WallComposerProps> = ({
   fixedPrivacy,
   onPostCreated,
 }) => {
-  const { profile, refreshProfile } = useFirebase();
+  const { profile, refreshProfile } = useAuth();
   const [text, setText] = useState('');
   const [codeSnippet, setCodeSnippet] = useState('');
   const [location, setLocation] = useState('');
@@ -28,6 +28,7 @@ export const WallComposer: React.FC<WallComposerProps> = ({
   const [privacy, setPrivacy] = useState<PrivacyLevel>(fixedPrivacy ?? 2);
   const [taggedUids, setTaggedUids] = useState<string[]>([]);
   const [imageFile, setImageFile] = useState<File | null>(null);
+  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
 
   const [showCode, setShowCode] = useState(false);
   const [showPhoto, setShowPhoto] = useState(false);
@@ -35,6 +36,16 @@ export const WallComposer: React.FC<WallComposerProps> = ({
   const [showLocation, setShowLocation] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!imageFile) {
+      setPreviewUrl(null);
+      return;
+    }
+    const objUrl = URL.createObjectURL(imageFile);
+    setPreviewUrl(objUrl);
+    return () => URL.revokeObjectURL(objUrl);
+  }, [imageFile]);
 
   if (!profile) return null;
 
@@ -54,7 +65,6 @@ export const WallComposer: React.FC<WallComposerProps> = ({
       }
 
       await createWallPost({
-        author: profile,
         ownerUid: wallOwnerUid,
         wallType,
         category,
@@ -84,29 +94,49 @@ export const WallComposer: React.FC<WallComposerProps> = ({
   };
 
   return (
-    <div className="sx-card mb-4">
-      <div className="sx-card-header d-flex flex-wrap align-items-center justify-content-between gap-2">
-        <span>Nova Publicação Técnica</span>
-        <span className="small fw-normal d-none d-sm-inline" style={{ color: '#94a3b8' }}>
-          Pesquisa ética · Código · Write-ups
-        </span>
-      </div>
-      <div className="sx-card-body">
+    <div className="sx-card mb-3">
+      <div className="sx-card-body pb-3">
         {error && <div className="alert alert-danger py-2 small mb-3">{error}</div>}
         <form onSubmit={handleSubmit}>
           <div className="d-flex gap-2 gap-sm-3 align-items-start mb-3">
-            <UserAvatar user={profile} size={40} />
+            <UserAvatar user={profile} size={42} />
             <div className="flex-grow-1 min-w-0">
               <textarea
                 className="form-control"
-                rows={3}
+                style={{ borderRadius: 14 }}
+                rows={2}
                 maxLength={LIMITS.POST_TEXT_MAX}
                 value={text}
                 onChange={(e) => setText(e.target.value)}
-                placeholder={`Compartilhe uma descoberta ética, metodologia de pentest ou dica de código seguro, ${profile.firstName}...`}
+                placeholder={`No que você está pesquisando agora, ${profile.firstName}?`}
               />
             </div>
           </div>
+
+          {previewUrl && (
+            <div
+              className="position-relative mb-3 rounded-3 overflow-hidden"
+              style={{ border: '1px solid rgba(226,232,240,0.08)', background: '#0b0e14' }}
+            >
+              <img
+                src={previewUrl}
+                alt="Pré-visualização da imagem"
+                className="img-fluid w-100"
+                style={{ maxHeight: 260, objectFit: 'contain' }}
+              />
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm position-absolute top-0 end-0 m-2"
+                onClick={() => {
+                  setImageFile(null);
+                  setShowPhoto(false);
+                }}
+                aria-label="Remover imagem anexada"
+              >
+                <i className="fa fa-times" />
+              </button>
+            </div>
+          )}
 
           {showCode && (
             <div className="mb-3">
@@ -169,7 +199,7 @@ export const WallComposer: React.FC<WallComposerProps> = ({
 
           {showPhoto && (
             <div className="mb-3">
-              <label className="form-label small text-secondary">Anexar Captura ou Diagrama</label>
+              <label className="form-label small text-secondary">Anexar Foto ou Print</label>
               <input
                 type="file"
                 accept="image/png,image/jpeg,image/webp,image/gif"
@@ -179,10 +209,46 @@ export const WallComposer: React.FC<WallComposerProps> = ({
             </div>
           )}
 
+          {/* Facebook-style Quick Action Strip */}
           <div
-            className="d-flex flex-wrap align-items-center justify-content-between gap-2 pt-2 border-top"
+            className="sx-composer-tools py-2 border-top border-bottom mb-2"
             style={{ borderColor: 'rgba(226,232,240,0.08)' }}
           >
+            <button
+              type="button"
+              className={`sx-composer-tool-btn ${showPhoto ? 'active' : ''}`}
+              onClick={() => setShowPhoto((v) => !v)}
+            >
+              <i className="fa fa-image" style={{ color: '#4ade80' }} />
+              <span>Foto / Print</span>
+            </button>
+            <button
+              type="button"
+              className={`sx-composer-tool-btn ${showCode ? 'active' : ''}`}
+              onClick={() => setShowCode((v) => !v)}
+            >
+              <i className="fa fa-code" style={{ color: '#38bdf8' }} />
+              <span>Código / PoC</span>
+            </button>
+            <button
+              type="button"
+              className={`sx-composer-tool-btn ${showFriends ? 'active' : ''}`}
+              onClick={() => setShowFriends((v) => !v)}
+            >
+              <i className="fa fa-user-tag" style={{ color: '#fbbf24' }} />
+              <span>Marcar</span>
+            </button>
+            <button
+              type="button"
+              className={`sx-composer-tool-btn ${showLocation ? 'active' : ''}`}
+              onClick={() => setShowLocation((v) => !v)}
+            >
+              <i className="fa fa-map-marker-alt" style={{ color: '#f87171' }} />
+              <span>Local</span>
+            </button>
+          </div>
+
+          <div className="d-flex flex-wrap align-items-center justify-content-between gap-2 pt-1">
             <div className="d-flex flex-wrap align-items-center gap-2">
               <select
                 className="form-select form-select-sm w-auto"
@@ -197,43 +263,6 @@ export const WallComposer: React.FC<WallComposerProps> = ({
                 ))}
               </select>
 
-              <button
-                type="button"
-                className="btn btn-secondary btn-sm"
-                onClick={() => setShowCode((v) => !v)}
-                title="Adicionar bloco de código"
-              >
-                <i className="fa fa-code me-1" />
-                Código
-              </button>
-              <button
-                type="button"
-                className="btn btn-secondary btn-sm"
-                onClick={() => setShowPhoto((v) => !v)}
-                title="Anexar imagem"
-              >
-                <i className="fa fa-camera me-1" />
-                Imagem
-              </button>
-              <button
-                type="button"
-                className="btn btn-secondary btn-sm"
-                onClick={() => setShowFriends((v) => !v)}
-                title="Mencionar conexões"
-              >
-                <i className="fa fa-user-plus" />
-              </button>
-              <button
-                type="button"
-                className="btn btn-secondary btn-sm"
-                onClick={() => setShowLocation((v) => !v)}
-                title="Localização"
-              >
-                <i className="fa fa-map-marker-alt" />
-              </button>
-            </div>
-
-            <div className="d-flex flex-wrap align-items-center gap-2 ms-auto">
               {!fixedPrivacy && (
                 <button
                   type="button"
@@ -246,17 +275,18 @@ export const WallComposer: React.FC<WallComposerProps> = ({
                       privacy === 2 ? 'fa-globe-americas' : 'fa-user-friends'
                     } me-1`}
                   />
-                  <span>{privacy === 2 ? 'Público' : 'Apenas Conexões'}</span>
+                  <span>{privacy === 2 ? 'Público' : 'Conexões'}</span>
                 </button>
               )}
-              <button
-                type="submit"
-                className="btn btn-primary btn-sm px-3 px-sm-4 text-nowrap"
-                disabled={submitting}
-              >
-                {submitting ? 'Publicando...' : 'Publicar'}
-              </button>
             </div>
+
+            <button
+              type="submit"
+              className="btn btn-primary btn-sm px-4 text-nowrap flex-grow-1 flex-sm-grow-0"
+              disabled={submitting}
+            >
+              {submitting ? 'Publicando...' : 'Publicar'}
+            </button>
           </div>
         </form>
       </div>
